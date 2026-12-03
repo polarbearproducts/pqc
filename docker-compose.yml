@@ -1,0 +1,13 @@
+services:
+  pqc-tester:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: pqc-preparedness-tester
+    ports:
+      - "4321:4321"
+    environment:
+      - NODE_ENV=production
+      - HOST=0.0.0.0
+      - PORT=4321
+    restart: unless-stopped

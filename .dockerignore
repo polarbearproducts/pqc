@@ -1,0 +1,10 @@
+node_modules
+.git
+.vscode
+dist
+.astro
+.DS_Store
+README.md
+LICENSE
+AGENTS.md
+CLAUDE.md
