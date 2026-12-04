@@ -61,12 +61,12 @@ The `Dockerfile` uses **`node:26-alpine`** (Alpine 3.24+ with **OpenSSL 3.5+**) 
 
 **Option A — Pull pre-built multi-arch image (`linux/amd64` & `linux/arm64`) from GitHub Container Registry:**
 ```bash
-docker run -d --name pqc-preparedness-tester -p 4321:4321 ghcr.io/<your-org>/<your-repo>:latest
+docker run -d --name pqc-preparedness-tester -p 4321:4321 ghcr.io/polarbearproducts/pqc:latest
 ```
 
 **Option B — Clone and build locally with Docker Compose:**
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/polarbearproducts/pqc.git
 cd pqc
 docker compose up --build -d
 ```

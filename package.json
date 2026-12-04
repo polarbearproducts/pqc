@@ -5,6 +5,11 @@
   "type": "module",
   "version": "0.1.0",
   "license": "GPL-3.0-or-later",
+  "homepage": "https://github.com/polarbearproducts/pqc",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/polarbearproducts/pqc.git"
+  },
   "keywords": [
     "pqc",
     "post-quantum",
