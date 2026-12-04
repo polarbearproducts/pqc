@@ -1,6 +1,7 @@
 import type { APIRoute } from 'astro';
 import { scanTarget, type ScanProtocol, type ScanResult } from '../../lib/scanner';
 import { scanSshTarget } from '../../lib/sshScanner';
+import { scanDnssecTarget } from '../../lib/dnssecScanner';
 import { normalizeTargetInput, summarizeBatchResults, type BatchTarget } from '../../lib/batch';
 
 const MAX_TARGETS = 50;
@@ -46,12 +47,34 @@ export const POST: APIRoute = async ({ request }) => {
       if (targets.length >= MAX_TARGETS) break;
       const hostStr = typeof item === 'string' ? item : String(item?.host || '');
       const explicitProto: ScanProtocol | undefined =
-        typeof item === 'object' && item?.protocol === 'ssh'
-          ? 'ssh'
-          : typeof item === 'object' && item?.protocol === 'tls'
-            ? 'tls'
-            : undefined;
-      const fallbackPort = explicitProto === 'ssh' ? 22 : 443;
+        typeof item === 'object' &&
+        (item?.protocol === 'ssh' ||
+          item?.protocol === 'dnssec' ||
+          item?.protocol === 'dot' ||
+          item?.protocol === 'doh' ||
+          item?.protocol === 'ftps' ||
+          item?.protocol === 'ftps-implicit' ||
+          item?.protocol === 'smtp' ||
+          item?.protocol === 'smtps' ||
+          item?.protocol === 'tls')
+          ? item.protocol
+          : undefined;
+      const fallbackPort =
+        explicitProto === 'ssh'
+          ? 22
+          : explicitProto === 'dnssec'
+            ? 53
+            : explicitProto === 'dot'
+              ? 853
+              : explicitProto === 'ftps'
+                ? 21
+                : explicitProto === 'ftps-implicit'
+                  ? 990
+                  : explicitProto === 'smtp'
+                    ? 587
+                    : explicitProto === 'smtps'
+                      ? 465
+                      : 443;
       const portNum = typeof item === 'object' && item?.port ? Number(item.port) : fallbackPort;
       const normalized = normalizeTargetInput(hostStr, isNaN(portNum) ? fallbackPort : portNum, explicitProto);
       if (!normalized) continue;
@@ -69,11 +92,17 @@ export const POST: APIRoute = async ({ request }) => {
       });
     }
 
-    const results: ScanResult[] = await runWithConcurrency(targets, CONCURRENCY, (target) =>
-      target.protocol === 'ssh'
-        ? scanSshTarget(target.host, target.port)
-        : scanTarget(target.host, target.port)
-    );
+    const results: ScanResult[] = await runWithConcurrency(targets, CONCURRENCY, async (target) => {
+      if (target.protocol === 'ssh') return scanSshTarget(target.host, target.port);
+      if (target.protocol === 'dnssec') return scanDnssecTarget(target.host, target.port);
+      if (target.protocol === 'ftps') {
+        return scanTarget(target.host, target.port, { starttls: 'ftp', protocol: 'ftps' });
+      }
+      if (target.protocol === 'smtp') {
+        return scanTarget(target.host, target.port, { starttls: 'smtp', protocol: 'smtp' });
+      }
+      return scanTarget(target.host, target.port, { protocol: target.protocol || 'tls' });
+    });
 
     return new Response(
       JSON.stringify({

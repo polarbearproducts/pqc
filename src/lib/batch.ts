@@ -27,6 +27,27 @@ export function normalizeTargetInput(
       if (parsed.protocol === 'ssh:') {
         protocol = 'ssh';
         if (fallbackPort === 443) port = 22;
+      } else if (parsed.protocol === 'dnssec:' || parsed.protocol === 'dns:') {
+        protocol = 'dnssec';
+        if (fallbackPort === 443) port = 53;
+      } else if (parsed.protocol === 'dot:') {
+        protocol = 'dot';
+        if (fallbackPort === 443) port = 853;
+      } else if (parsed.protocol === 'doh:') {
+        protocol = 'doh';
+        if (fallbackPort === 443) port = 443;
+      } else if (parsed.protocol === 'ftps:') {
+        protocol = 'ftps';
+        if (fallbackPort === 443) port = 21;
+      } else if (parsed.protocol === 'ftps-implicit:') {
+        protocol = 'ftps-implicit';
+        if (fallbackPort === 443) port = 990;
+      } else if (parsed.protocol === 'smtp:') {
+        protocol = 'smtp';
+        if (fallbackPort === 443) port = 587;
+      } else if (parsed.protocol === 'smtps:') {
+        protocol = 'smtps';
+        if (fallbackPort === 443) port = 465;
       }
       cleaned = parsed.hostname;
       if (parsed.port) {
@@ -57,7 +78,22 @@ export function normalizeTargetInput(
   cleaned = cleaned.trim().replace(/[^a-zA-Z0-9.\-_]/g, '');
   if (!cleaned) return null;
 
-  const defaultPort = protocol === 'ssh' ? 22 : 443;
+  const defaultPort =
+    protocol === 'ssh'
+      ? 22
+      : protocol === 'dnssec'
+        ? 53
+        : protocol === 'dot'
+          ? 853
+          : protocol === 'ftps'
+            ? 21
+            : protocol === 'ftps-implicit'
+              ? 990
+              : protocol === 'smtp'
+                ? 587
+                : protocol === 'smtps'
+                  ? 465
+                  : 443;
   const validPort = Number.isInteger(port) && port > 0 && port <= 65535 ? port : defaultPort;
   const result: BatchTarget = { host: cleaned, port: validPort };
   if (protocol) result.protocol = protocol;
@@ -140,10 +176,43 @@ export function parseTargetsCsv(csvText: string): BatchTarget[] {
 
     const rawProto = protocolCol >= 0 && cols[protocolCol] ? cols[protocolCol].toLowerCase().trim() : '';
     const explicitProtocol: ScanProtocol | undefined =
-      rawProto === 'ssh' ? 'ssh' : rawProto === 'tls' || rawProto === 'https' ? 'tls' : undefined;
+      rawProto === 'ssh'
+        ? 'ssh'
+        : rawProto === 'dnssec' || rawProto === 'dns'
+          ? 'dnssec'
+          : rawProto === 'dot'
+            ? 'dot'
+            : rawProto === 'doh'
+              ? 'doh'
+              : rawProto === 'ftps' || rawProto === 'ftp' || rawProto === 'ftps-explicit'
+                ? 'ftps'
+                : rawProto === 'ftps-implicit'
+                  ? 'ftps-implicit'
+                  : rawProto === 'smtp' || rawProto === 'smtp-starttls'
+                    ? 'smtp'
+                    : rawProto === 'smtps'
+                      ? 'smtps'
+                      : rawProto === 'tls' || rawProto === 'https'
+                        ? 'tls'
+                        : undefined;
 
     const rawPort = portCol >= 0 && cols[portCol] ? parseInt(cols[portCol], 10) : NaN;
-    const defaultPort = explicitProtocol === 'ssh' ? 22 : 443;
+    const defaultPort =
+      explicitProtocol === 'ssh'
+        ? 22
+        : explicitProtocol === 'dnssec'
+          ? 53
+          : explicitProtocol === 'dot'
+            ? 853
+            : explicitProtocol === 'ftps'
+              ? 21
+              : explicitProtocol === 'ftps-implicit'
+                ? 990
+                : explicitProtocol === 'smtp'
+                  ? 587
+                  : explicitProtocol === 'smtps'
+                    ? 465
+                    : 443;
     const explicitPort = !isNaN(rawPort) && rawPort > 0 && rawPort <= 65535 ? rawPort : defaultPort;
 
     const normalized = normalizeTargetInput(rawHost, explicitPort, explicitProtocol);
@@ -299,10 +368,12 @@ export function exportResultsToCsv(results: ScanResult[]): string {
 
     const supportedGroups = r.ssh
       ? r.ssh.kexAlgorithms.join('; ')
-      : (r.groupSupport || [])
-          .filter((g) => g.status === 'supported')
-          .map((g) => g.group)
-          .join('; ');
+      : r.dnssec
+        ? r.dnssec.dnskeys.map((k) => `${k.role}:${k.algorithmName}${k.keyBits ? `(${k.keyBits})` : ''}`).join('; ')
+        : (r.groupSupport || [])
+            .filter((g) => g.status === 'supported')
+            .map((g) => g.group)
+            .join('; ');
 
     const leaf = r.certificates?.[0];
     const disallowed = (r.cnsa?.disallowedAlgorithms || []).join('; ');

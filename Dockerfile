@@ -1,19 +1,20 @@
 # Production build stage
-FROM node:22-alpine AS builder
+FROM node:26-alpine AS builder
 WORKDIR /app
+ENV ASTRO_TELEMETRY_DISABLED=1
 COPY package*.json ./
 RUN npm ci
 COPY . .
 RUN npm run build
 
 # Runner stage
-FROM node:22-alpine AS runner
+FROM node:26-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 ENV HOST=0.0.0.0
 ENV PORT=4321
 
-# Install openssl for detailed TLS negotiation checks
+# Install OpenSSL 3.5+ (Alpine 3.24+) for PQC key-exchange & STARTTLS probing
 RUN apk add --no-cache openssl
 
 COPY --from=builder /app/package*.json ./

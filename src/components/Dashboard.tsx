@@ -48,6 +48,12 @@ function formatCategoryLabel(category: string): string {
       return 'SSH MAC';
     case 'host_key':
       return 'SSH Host Key';
+    case 'dnskey':
+      return 'DNSKEY';
+    case 'ds_digest':
+      return 'DS Digest';
+    case 'rrsig':
+      return 'RRSIG';
     case 'certificate_key':
       return 'Cert Public Key';
     case 'certificate_signature':
@@ -64,7 +70,10 @@ export default function Dashboard() {
   // Single scan inputs
   const [host, setHost] = useState('');
   const [port, setPort] = useState('443');
-  const [scanProtocol, setScanProtocol] = useState<'tls' | 'ssh'>('tls');
+  const [scanProtocol, setScanProtocol] = useState<
+    'tls' | 'ssh' | 'dnssec' | 'dot' | 'doh' | 'ftps' | 'ftps-implicit' | 'smtp' | 'smtps'
+  >('tls');
+  const [dnsResolver, setDnsResolver] = useState('');
 
   // Batch scan inputs & results
   const [batchText, setBatchText] = useState('');
@@ -175,12 +184,20 @@ export default function Dashboard() {
       const response = await fetch(`/api/scan`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ host: targetHost, port: parseInt(port, 10), protocol: scanProtocol })
+        body: JSON.stringify({
+          host: targetHost,
+          port: parseInt(port, 10),
+          protocol: scanProtocol,
+          ...(scanProtocol === 'dnssec' && dnsResolver.trim() ? { resolver: dnsResolver.trim() } : {})
+        })
       });
 
       const data = await response.json();
       if (!response.ok) {
         throw new Error(data.error || 'Server returned an error');
+      }
+      if (data.success === false) {
+        throw new Error(data.error || 'Target scan failed');
       }
 
       setResult(data);
@@ -207,7 +224,12 @@ export default function Dashboard() {
     const sample = [
       'location,port,protocol,label',
       'cloudflare.com,443,tls,Public PQC Edge',
-      'google.com,443,tls,Public Search',
+      'cloudflare.com,53,dnssec,Cloudflare DNSSEC Zone',
+      '1.1.1.1,853,dot,Cloudflare DoT Resolver',
+      'dns.google,443,doh,Google DoH Resolver',
+      'test.rebex.net,21,ftps,Public Explicit FTPS',
+      'smtp.gmail.com,587,smtp,Gmail SMTP STARTTLS',
+      'smtp.gmail.com,465,smtps,Gmail SMTPS Implicit',
       'github.com,22,ssh,GitHub SSH Endpoint',
       'internal-app.corp.local,8443,tls,Internal Portal'
     ].join('\n');
@@ -370,42 +392,146 @@ export default function Dashboard() {
 
         {scanMode === 'single' ? (
           <form onSubmit={handleScan} style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap', alignItems: 'flex-end' }}>
-            <div style={{ width: '140px' }} className="form-group">
+            <div style={{ width: '215px' }} className="form-group">
               <label className="form-label">PROTOCOL</label>
               <select
                 className="input-field input-field-mono"
                 value={scanProtocol}
                 onChange={(e) => {
-                  const next = e.target.value === 'ssh' ? 'ssh' : 'tls';
+                  const val = e.target.value;
+                  const next:
+                    | 'tls'
+                    | 'ssh'
+                    | 'dnssec'
+                    | 'dot'
+                    | 'doh'
+                    | 'ftps'
+                    | 'ftps-implicit'
+                    | 'smtp'
+                    | 'smtps' =
+                    val === 'ssh' ||
+                    val === 'dnssec' ||
+                    val === 'dot' ||
+                    val === 'doh' ||
+                    val === 'ftps' ||
+                    val === 'ftps-implicit' ||
+                    val === 'smtp' ||
+                    val === 'smtps'
+                      ? val
+                      : 'tls';
                   setScanProtocol(next);
-                  if (next === 'ssh' && port === '443') setPort('22');
-                  if (next === 'tls' && port === '22') setPort('443');
+                  if (
+                    port === '443' ||
+                    port === '22' ||
+                    port === '53' ||
+                    port === '853' ||
+                    port === '21' ||
+                    port === '990' ||
+                    port === '587' ||
+                    port === '465' ||
+                    port === '25'
+                  ) {
+                    setPort(
+                      next === 'ssh'
+                        ? '22'
+                        : next === 'dnssec'
+                          ? '53'
+                          : next === 'dot'
+                            ? '853'
+                            : next === 'ftps'
+                              ? '21'
+                              : next === 'ftps-implicit'
+                                ? '990'
+                                : next === 'smtp'
+                                  ? '587'
+                                  : next === 'smtps'
+                                    ? '465'
+                                    : '443'
+                    );
+                  }
                 }}
                 disabled={loading}
               >
-                <option value="tls">TLS / HTTPS</option>
-                <option value="ssh">SSH-2</option>
+                <option value="tls">TLS / HTTPS (:443)</option>
+                <option value="dot">DoT (:853)</option>
+                <option value="doh">DoH (:443)</option>
+                <option value="dnssec">DNSSEC (:53)</option>
+                <option value="ftps">FTPS Explicit (:21)</option>
+                <option value="ftps-implicit">FTPS Implicit (:990)</option>
+                <option value="smtp">SMTP STARTTLS (:587)</option>
+                <option value="smtps">SMTPS Implicit (:465)</option>
+                <option value="ssh">SSH-2 (:22)</option>
               </select>
             </div>
 
             <div style={{ flex: '1', minWidth: '240px' }} className="form-group">
-              <label className="form-label">TARGET_HOSTNAME / IP</label>
+              <label className="form-label">
+                {scanProtocol === 'dnssec'
+                  ? 'TARGET_DOMAIN'
+                  : scanProtocol === 'dot' || scanProtocol === 'doh'
+                    ? 'DNS_RESOLVER_HOST / IP'
+                    : 'TARGET_HOSTNAME / IP'}
+              </label>
               <input 
                 type="text" 
                 className="input-field input-field-mono" 
-                placeholder={scanProtocol === 'ssh' ? 'e.g. github.com or bastion.corp.local' : 'e.g. cloudflare.com or internal-server'}
+                placeholder={
+                  scanProtocol === 'ssh'
+                    ? 'e.g. github.com or bastion.corp.local'
+                    : scanProtocol === 'dnssec'
+                      ? 'e.g. cloudflare.com or corp.internal'
+                      : scanProtocol === 'dot'
+                        ? 'e.g. 1.1.1.1 or dns.quad9.net'
+                        : scanProtocol === 'doh'
+                          ? 'e.g. cloudflare-dns.com or dns.google'
+                          : scanProtocol === 'ftps' || scanProtocol === 'ftps-implicit'
+                            ? 'e.g. test.rebex.net or ftp.corp.local'
+                            : scanProtocol === 'smtp' || scanProtocol === 'smtps'
+                              ? 'e.g. smtp.gmail.com or mail.corp.local'
+                              : 'e.g. cloudflare.com or internal-server'
+                }
                 value={host}
                 onChange={(e) => setHost(e.target.value)}
                 disabled={loading}
               />
             </div>
 
+            {scanProtocol === 'dnssec' && (
+              <div style={{ width: '210px' }} className="form-group">
+                <label className="form-label">DNS_RESOLVER (OPT)</label>
+                <input
+                  type="text"
+                  className="input-field input-field-mono"
+                  placeholder="System default / DoH"
+                  value={dnsResolver}
+                  onChange={(e) => setDnsResolver(e.target.value)}
+                  disabled={loading}
+                />
+              </div>
+            )}
+
             <div style={{ width: '120px' }} className="form-group">
               <label className="form-label">NETWORK_PORT</label>
               <input 
                 type="number" 
                 className="input-field input-field-mono" 
-                placeholder={scanProtocol === 'ssh' ? '22' : '443'}
+                placeholder={
+                  scanProtocol === 'ssh'
+                    ? '22'
+                    : scanProtocol === 'dnssec'
+                      ? '53'
+                      : scanProtocol === 'dot'
+                        ? '853'
+                        : scanProtocol === 'ftps'
+                          ? '21'
+                          : scanProtocol === 'ftps-implicit'
+                            ? '990'
+                            : scanProtocol === 'smtp'
+                              ? '587'
+                              : scanProtocol === 'smtps'
+                                ? '465'
+                                : '443'
+                }
                 value={port}
                 onChange={(e) => setPort(e.target.value)}
                 disabled={loading}
@@ -423,7 +549,23 @@ export default function Dashboard() {
                   <span className="cursor-blink">⠋</span> RUNNING_DEEP_HANDSHAKE_AUDIT...
                 </>
               ) : (
-                scanProtocol === 'ssh' ? 'RUN SSH PQC AUDIT' : 'RUN TLS PQC AUDIT'
+                scanProtocol === 'ssh'
+                  ? 'RUN SSH PQC AUDIT'
+                  : scanProtocol === 'dnssec'
+                    ? 'RUN DNSSEC AUDIT'
+                    : scanProtocol === 'dot'
+                      ? 'RUN DoT (:853) AUDIT'
+                      : scanProtocol === 'doh'
+                        ? 'RUN DoH (:443) AUDIT'
+                        : scanProtocol === 'ftps'
+                          ? 'RUN FTPS (:21) AUDIT'
+                          : scanProtocol === 'ftps-implicit'
+                            ? 'RUN FTPS (:990) AUDIT'
+                            : scanProtocol === 'smtp'
+                              ? 'RUN SMTP STARTTLS AUDIT'
+                              : scanProtocol === 'smtps'
+                                ? 'RUN SMTPS (:465) AUDIT'
+                                : 'RUN TLS PQC AUDIT'
               )}
             </button>
           </form>
@@ -657,7 +799,37 @@ export default function Dashboard() {
             {/* Status Rating Banner */}
             <div style={{ display: 'flex', gap: '1.25rem', flexWrap: 'wrap', alignItems: 'flex-end' }}>
               <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '0.25rem' }}>
-                <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>PQC_READINESS</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                  <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>PQC_READINESS</span>
+                  <span className="info-tooltip">
+                    <button
+                      type="button"
+                      className="info-tooltip-trigger"
+                      aria-label="Explain PQC Readiness and CNSA 1.0/2.0 relationship"
+                    >
+                      ?
+                    </button>
+                    <div className="info-tooltip-content" role="tooltip">
+                      <div style={{ color: '#fff', fontWeight: 600, marginBottom: '0.4rem', fontFamily: 'var(--font-mono)', fontSize: '0.74rem' }}>
+                        PQC Readiness vs. CNSA 1.0 &amp; 2.0
+                      </div>
+                      <ul style={{ paddingLeft: '1.1rem', margin: '0 0 0.5rem 0', display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                        <li>
+                          <strong>QUANTUM READY:</strong> Both key establishment and authentication/certificates use post-quantum algorithms (aligns with <strong>CNSA 2.0</strong> when using ML-KEM-1024 + ML-DSA-87 / LMS / XMSS).
+                        </li>
+                        <li>
+                          <strong>PQC HYBRID:</strong> Uses PQC hybrid key exchange (e.g., X25519MLKEM768) to defend against <em>collect-today, decrypt-later</em>, while certificates/host keys remain classical. Commercial hybrids below ML-KEM-1024 do not meet strict <strong>CNSA 2.0</strong>.
+                        </li>
+                        <li>
+                          <strong>CLASSIC ONLY:</strong> Uses only classical ECC/RSA/DH. Even <strong>CNSA 1.0</strong> (P-384 / RSA &ge; 3072) is classical—it protects against current threats, not scaled quantum computers or retroactive decryption.
+                        </li>
+                      </ul>
+                      <div style={{ borderTop: '1px solid var(--border-color)', paddingTop: '0.45rem', color: 'var(--text-muted)', fontSize: '0.72rem' }}>
+                        Note: For <strong>DNSSEC</strong>, IETF PQC signature standards are not yet finalized, so <strong>CNSA 1.0 + CLASSIC ONLY</strong> is currently the highest achievable posture.
+                      </div>
+                    </div>
+                  </span>
+                </div>
                 {result.isQuantumReady ? (
                   <span className="badge badge-success" style={{ fontSize: '0.9rem', padding: '0.45rem 0.9rem' }}>QUANTUM READY</span>
                 ) : result.isHybrid ? (
@@ -782,6 +954,99 @@ export default function Dashboard() {
               </div>
             </div>
           </div>
+
+          {/* DNSSEC Chain & Key Audit Panel */}
+          {result.dnssec && (
+            <div style={{ marginTop: '2rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.75rem' }}>
+                <h3 style={{ fontSize: '1rem', color: 'var(--text-secondary)', fontFamily: 'var(--font-mono)' }}>
+                  [3] DNSSEC_CHAIN_&amp;_KEY_AUDIT
+                </h3>
+                <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', fontFamily: 'var(--font-mono)' }}>
+                  <span className={`badge ${result.dnssec.signed ? 'badge-success' : 'badge-error'}`} style={{ fontSize: '0.68rem' }}>
+                    {result.dnssec.signed ? 'SIGNED ZONE' : 'UNSIGNED'}
+                  </span>
+                  <span className="badge badge-cyan" style={{ fontSize: '0.68rem' }}>
+                    {result.dnssec.transport.toUpperCase()} &bull; {result.dnssec.resolverUsed}
+                  </span>
+                  {result.dnssec.authenticatedData && (
+                    <span className="badge badge-violet" style={{ fontSize: '0.68rem' }}>AD VALIDATED</span>
+                  )}
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '1rem', fontFamily: 'var(--font-mono)', fontSize: '0.78rem' }}>
+                {/* DNSKEY Records */}
+                <div style={{ background: 'rgba(0,0,0,0.18)', border: '1px solid var(--border-color)', borderRadius: '8px', padding: '0.9rem' }}>
+                  <div style={{ color: 'var(--cyan-accent)', marginBottom: '0.5rem', fontWeight: 'bold' }}>
+                    DNSKEY RECORDS ({result.dnssec.dnskeys.length})
+                  </div>
+                  {result.dnssec.dnskeys.length > 0 ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', color: 'var(--text-secondary)' }}>
+                      {result.dnssec.dnskeys.map((k, idx) => (
+                        <div key={`${k.keyTag}-${idx}`} style={{ borderBottom: '1px solid rgba(255,255,255,0.05)', paddingBottom: '0.35rem' }}>
+                          <div style={{ color: 'var(--text-primary)' }}>
+                            <strong>{k.role}</strong> #{k.keyTag} (flags {k.flags})
+                          </div>
+                          <div>
+                            {k.algorithmName} (ID {k.algorithmId}){k.keyBits ? ` • ${k.keyBits}-bit` : ''}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div style={{ color: 'var(--text-muted)' }}>No DNSKEY records published.</div>
+                  )}
+                </div>
+
+                {/* DS Records */}
+                <div style={{ background: 'rgba(0,0,0,0.18)', border: '1px solid var(--border-color)', borderRadius: '8px', padding: '0.9rem' }}>
+                  <div style={{ color: 'var(--cyan-accent)', marginBottom: '0.5rem', fontWeight: 'bold' }}>
+                    PARENT DS RECORDS ({result.dnssec.dsRecords.length})
+                  </div>
+                  {result.dnssec.dsRecords.length > 0 ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', color: 'var(--text-secondary)' }}>
+                      {result.dnssec.dsRecords.map((ds, idx) => (
+                        <div key={`${ds.keyTag}-${ds.digestType}-${idx}`} style={{ borderBottom: '1px solid rgba(255,255,255,0.05)', paddingBottom: '0.35rem' }}>
+                          <div style={{ color: 'var(--text-primary)' }}>
+                            KeyTag #{ds.keyTag} &bull; {ds.digestName} (Type {ds.digestType})
+                          </div>
+                          <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', wordBreak: 'break-all' }}>
+                            Alg: {ds.algorithmName} • {ds.digestHex.slice(0, 24)}...
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div style={{ color: 'var(--text-muted)' }}>No DS record found at parent zone.</div>
+                  )}
+                </div>
+
+                {/* RRSIG Records */}
+                <div style={{ background: 'rgba(0,0,0,0.18)', border: '1px solid var(--border-color)', borderRadius: '8px', padding: '0.9rem' }}>
+                  <div style={{ color: 'var(--cyan-accent)', marginBottom: '0.5rem', fontWeight: 'bold' }}>
+                    RRSIG SIGNATURES ({result.dnssec.rrsigs.length})
+                  </div>
+                  {result.dnssec.rrsigs.length > 0 ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', color: 'var(--text-secondary)' }}>
+                      {result.dnssec.rrsigs.map((sig, idx) => (
+                        <div key={`${sig.typeCovered}-${sig.keyTag}-${idx}`} style={{ borderBottom: '1px solid rgba(255,255,255,0.05)', paddingBottom: '0.35rem' }}>
+                          <div style={{ color: sig.expired ? 'var(--error-red)' : 'var(--text-primary)' }}>
+                            {sig.typeCovered} &bull; {sig.algorithmName} {sig.expired ? '(EXPIRED)' : ''}
+                          </div>
+                          <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>
+                            Valid: {sig.inception.slice(0, 10)} to {sig.expiration.slice(0, 10)}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div style={{ color: 'var(--text-muted)' }}>No RRSIG signatures returned.</div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* SSH KEXINIT Algorithms Panel */}
           {result.ssh && (
@@ -1116,9 +1381,10 @@ export default function Dashboard() {
             </p>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.25rem', fontSize: '0.75rem', fontFamily: 'var(--font-mono)', color: 'var(--text-muted)' }}>
               <div style={{ color: 'var(--success-green)' }}>[x] SSH-2 (LIVE)</div>
-              <div>[ ] DNSSEC</div>
-              <div>[ ] IPSec VPN</div>
-              <div>[ ] FTPS / RDP</div>
+              <div style={{ color: 'var(--success-green)' }}>[x] DNSSEC / DoT / DoH</div>
+              <div style={{ color: 'var(--success-green)' }}>[x] FTPS (:21 / :990)</div>
+              <div style={{ color: 'var(--success-green)' }}>[x] SMTP / SMTPS</div>
+              <div>[ ] IPSec / RDP</div>
             </div>
           </div>
 

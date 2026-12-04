@@ -1,4 +1,5 @@
-import { exec, execFile } from 'child_process';
+import { execFile } from 'child_process';
+import net from 'net';
 import tls from 'tls';
 import { X509Certificate } from 'crypto';
 import {
@@ -9,11 +10,26 @@ import {
   evaluateProtocol,
   type CnsaAssessment,
   type CnsaLevel
-} from './cnsa';
+} from './cnsa.ts';
 
-import type { SshScanDetails } from './sshScanner';
+import type { SshScanDetails } from './sshScanner.ts';
+import type { DnssecScanDetails } from './dnssecScanner.ts';
 
-export type ScanProtocol = 'tls' | 'ssh';
+export type ScanProtocol =
+  | 'tls'
+  | 'ssh'
+  | 'dnssec'
+  | 'dot'
+  | 'doh'
+  | 'ftps'
+  | 'ftps-implicit'
+  | 'smtp'
+  | 'smtps';
+export type StartTlsMode = 'ftp' | 'smtp';
+export interface ScanOptions {
+  starttls?: StartTlsMode;
+  protocol?: ScanProtocol;
+}
 export type ProbeStatus = 'supported' | 'rejected' | 'unsupported_by_client';
 
 export interface ProtocolProbeResult {
@@ -59,6 +75,7 @@ export interface ScanResult {
   protocolSupport?: ProtocolProbeResult[];
   groupSupport?: GroupProbeResult[];
   ssh?: SshScanDetails;
+  dnssec?: DnssecScanDetails;
   cnsa?: CnsaAssessment;
   rawOutput?: string;
 }
@@ -122,6 +139,166 @@ function isPqcCertAlg(alg?: string): boolean {
 }
 
 /**
+ * Build `openssl s_client` arguments, optionally including `-starttls <mode>`.
+ */
+export function buildOpenSSLArgs(
+  host: string,
+  port: number,
+  extraArgs: string[] = [],
+  starttls?: StartTlsMode
+): string[] {
+  const args = ['-connect', `${host}:${port}`, '-servername', host];
+  if (starttls) {
+    args.push('-starttls', starttls);
+  }
+  return [...args, ...extraArgs];
+}
+
+/**
+ * Negotiate an Explicit FTPS (`AUTH TLS`) upgrade on a raw TCP socket for native TLS fallback.
+ */
+export function openFtpStartTlsSocket(host: string, port: number, timeoutMs = 4500): Promise<net.Socket> {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host, port });
+    socket.setTimeout(timeoutMs);
+
+    let buffer = '';
+    let sentAuth = false;
+
+    const cleanup = () => {
+      socket.removeAllListeners('data');
+      socket.removeAllListeners('error');
+      socket.removeAllListeners('timeout');
+    };
+
+    socket.on('timeout', () => {
+      cleanup();
+      socket.destroy();
+      reject(new Error('FTPS STARTTLS negotiation timed out'));
+    });
+
+    socket.on('error', (err) => {
+      cleanup();
+      socket.destroy();
+      reject(err);
+    });
+
+    socket.on('data', (chunk: Buffer) => {
+      buffer += chunk.toString('ascii');
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || '';
+
+      for (const line of lines) {
+        if (!line) continue;
+        // Wait for final line of multi-line FTP reply (NNN<space>...)
+        if (!/^\d{3}\s/.test(line)) continue;
+        const code = parseInt(line.slice(0, 3), 10);
+
+        if (!sentAuth) {
+          if (code === 220) {
+            sentAuth = true;
+            socket.write('AUTH TLS\r\n');
+          } else {
+            cleanup();
+            socket.destroy();
+            reject(new Error(`Unexpected FTP greeting: ${line}`));
+            return;
+          }
+        } else {
+          if (code === 234) {
+            cleanup();
+            resolve(socket);
+            return;
+          } else {
+            cleanup();
+            socket.destroy();
+            reject(new Error(`FTP server rejected AUTH TLS: ${line}`));
+            return;
+          }
+        }
+      }
+    });
+  });
+}
+
+/**
+ * Negotiate an SMTP STARTTLS upgrade (`220` -> `EHLO` -> `250` -> `STARTTLS` -> `220`) for native TLS fallback.
+ */
+export function openSmtpStartTlsSocket(host: string, port: number, timeoutMs = 4500): Promise<net.Socket> {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host, port });
+    socket.setTimeout(timeoutMs);
+
+    let buffer = '';
+    let stage: 'greeting' | 'ehlo' | 'starttls' = 'greeting';
+
+    const cleanup = () => {
+      socket.removeAllListeners('data');
+      socket.removeAllListeners('error');
+      socket.removeAllListeners('timeout');
+    };
+
+    socket.on('timeout', () => {
+      cleanup();
+      socket.destroy();
+      reject(new Error('SMTP STARTTLS negotiation timed out'));
+    });
+
+    socket.on('error', (err) => {
+      cleanup();
+      socket.destroy();
+      reject(err);
+    });
+
+    socket.on('data', (chunk: Buffer) => {
+      buffer += chunk.toString('ascii');
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || '';
+
+      for (const line of lines) {
+        if (!line) continue;
+        // Wait for final line of multi-line SMTP reply (NNN<space>...)
+        if (!/^\d{3}\s/.test(line)) continue;
+        const code = parseInt(line.slice(0, 3), 10);
+
+        if (stage === 'greeting') {
+          if (code === 220) {
+            stage = 'ehlo';
+            socket.write('EHLO pqc-auditor.local\r\n');
+          } else {
+            cleanup();
+            socket.destroy();
+            reject(new Error(`Unexpected SMTP greeting: ${line}`));
+            return;
+          }
+        } else if (stage === 'ehlo') {
+          if (code === 250) {
+            stage = 'starttls';
+            socket.write('STARTTLS\r\n');
+          } else {
+            cleanup();
+            socket.destroy();
+            reject(new Error(`SMTP EHLO failed: ${line}`));
+            return;
+          }
+        } else if (stage === 'starttls') {
+          if (code === 220) {
+            cleanup();
+            resolve(socket);
+            return;
+          } else {
+            cleanup();
+            socket.destroy();
+            reject(new Error(`SMTP server rejected STARTTLS: ${line}`));
+            return;
+          }
+        }
+      }
+    });
+  });
+}
+
+/**
  * Execute an `openssl s_client` probe safely with stdin closed and a strict timeout.
  */
 function runOpenSSLProbe(args: string[], timeoutMs = 4000): Promise<{ ok: boolean; stdout: string; stderr: string }> {
@@ -140,19 +317,20 @@ function runOpenSSLProbe(args: string[], timeoutMs = 4000): Promise<{ ok: boolea
 /**
  * Enumerate supported TLS versions (1.0 - 1.3) using OpenSSL CLI.
  */
-async function probeProtocolsWithOpenSSL(host: string, port: number): Promise<ProtocolProbeResult[]> {
+async function probeProtocolsWithOpenSSL(
+  host: string,
+  port: number,
+  starttls?: StartTlsMode
+): Promise<ProtocolProbeResult[]> {
   return Promise.all(
     PROTOCOL_PROBES.map(async (probe) => {
-      const args = [
-        '-connect',
-        `${host}:${port}`,
-        '-servername',
+      const args = buildOpenSSLArgs(
         host,
-        probe.opensslFlag,
-        ...(probe.extraArgs || [])
-      ];
+        port,
+        [probe.opensslFlag, ...(probe.extraArgs || [])],
+        starttls
+      );
       const { stdout, stderr } = await runOpenSSLProbe(args);
-      const combined = `${stdout}\n${stderr}`;
 
       const cipherMatch = stdout.match(/Cipher is\s+(\S+)/i);
       const cipher = cipherMatch ? cipherMatch[1].trim() : undefined;
@@ -182,18 +360,12 @@ async function probeProtocolsWithOpenSSL(host: string, port: number): Promise<Pr
 async function probeGroupsWithOpenSSL(
   host: string,
   port: number,
-  defaultNegotiatedGroup?: string
+  defaultNegotiatedGroup?: string,
+  starttls?: StartTlsMode
 ): Promise<GroupProbeResult[]> {
   const results = await Promise.all(
     GROUP_PROBES.map(async (probe) => {
-      const args = [
-        '-connect',
-        `${host}:${port}`,
-        '-servername',
-        host,
-        '-groups',
-        probe.group
-      ];
+      const args = buildOpenSSLArgs(host, port, ['-groups', probe.group], starttls);
       const { stdout, stderr } = await runOpenSSLProbe(args);
 
       const cipherMatch = stdout.match(/Cipher is\s+(\S+)/i);
@@ -371,7 +543,7 @@ async function probeGroupsWithNativeTLS(host: string, port: number): Promise<Gro
 /**
  * Perform a PQC scanning probe using the OpenSSL CLI tool.
  */
-function scanWithOpenSSL(host: string, port: number): Promise<ScanResult> {
+function scanWithOpenSSL(host: string, port: number, options?: ScanOptions): Promise<ScanResult> {
   return new Promise((resolve, reject) => {
     // Avoid command injection by validating host
     const sanitizedHost = host.trim().replace(/[^a-zA-Z0-9\.\-_]/g, '');
@@ -381,17 +553,16 @@ function scanWithOpenSSL(host: string, port: number): Promise<ScanResult> {
       return reject(new Error('Invalid host or port specified'));
     }
 
-    const cmd = `openssl s_client -connect ${sanitizedHost}:${sanitizedPort} -servername ${sanitizedHost} -verify 5 </dev/null`;
-
-    exec(cmd, (error, stdout, stderr) => {
-      if (error) {
-        return reject(error);
+    const args = buildOpenSSLArgs(sanitizedHost, sanitizedPort, ['-verify', '5'], options?.starttls);
+    const child = execFile('openssl', ['s_client', ...args], { timeout: 8000 }, (error, stdout, stderr) => {
+      if (error && !stdout.includes('Cipher is')) {
+        return reject(new Error(stderr?.trim() || error.message));
       }
 
       const result: ScanResult = {
         host: sanitizedHost,
         port: sanitizedPort,
-        protocol: 'tls',
+        protocol: options?.protocol || 'tls',
         success: true,
         isPqcKeyExchange: false,
         isPqcCertificate: false,
@@ -510,8 +681,8 @@ function scanWithOpenSSL(host: string, port: number): Promise<ScanResult> {
 
       // Enumerate all supported TLS versions & key exchange groups in parallel
       Promise.all([
-        probeProtocolsWithOpenSSL(sanitizedHost, sanitizedPort),
-        probeGroupsWithOpenSSL(sanitizedHost, sanitizedPort, result.keyExchangeGroup)
+        probeProtocolsWithOpenSSL(sanitizedHost, sanitizedPort, options?.starttls),
+        probeGroupsWithOpenSSL(sanitizedHost, sanitizedPort, result.keyExchangeGroup, options?.starttls)
       ]).then(([protocolSupport, groupSupport]) => {
         result.protocolSupport = protocolSupport;
         result.groupSupport = groupSupport;
@@ -547,18 +718,56 @@ function scanWithOpenSSL(host: string, port: number): Promise<ScanResult> {
         resolve(result);
       });
     });
+    child.stdin?.end();
   });
 }
 
 /**
  * Fallback scanner using native Node.js TLS sockets (no OpenSSL command needed).
  */
-function scanWithNativeTLS(host: string, port: number): Promise<ScanResult> {
+async function scanWithNativeTLS(host: string, port: number, options?: ScanOptions): Promise<ScanResult> {
+  let startTlsSocket: net.Socket | undefined;
+  if (options?.starttls === 'ftp') {
+    try {
+      startTlsSocket = await openFtpStartTlsSocket(host, port);
+    } catch (err: any) {
+      return {
+        host,
+        port,
+        protocol: options?.protocol || 'ftps',
+        success: false,
+        error: err.message || 'FTPS STARTTLS negotiation failed',
+        isPqcKeyExchange: false,
+        isPqcCertificate: false,
+        isQuantumReady: false,
+        isHybrid: false,
+        certificates: []
+      };
+    }
+  } else if (options?.starttls === 'smtp') {
+    try {
+      startTlsSocket = await openSmtpStartTlsSocket(host, port);
+    } catch (err: any) {
+      return {
+        host,
+        port,
+        protocol: options?.protocol || 'smtp',
+        success: false,
+        error: err.message || 'SMTP STARTTLS negotiation failed',
+        isPqcKeyExchange: false,
+        isPqcCertificate: false,
+        isQuantumReady: false,
+        isHybrid: false,
+        certificates: []
+      };
+    }
+  }
+
   return new Promise((resolve) => {
     const result: ScanResult = {
       host,
       port,
-      protocol: 'tls',
+      protocol: options?.protocol || 'tls',
       success: false,
       isPqcKeyExchange: false,
       isPqcCertificate: false,
@@ -568,8 +777,7 @@ function scanWithNativeTLS(host: string, port: number): Promise<ScanResult> {
     };
 
     const socket = tls.connect({
-      host,
-      port,
+      ...(startTlsSocket ? { socket: startTlsSocket } : { host, port }),
       servername: host,
       rejectUnauthorized: false
     }, () => {
@@ -692,14 +900,18 @@ function scanWithNativeTLS(host: string, port: number): Promise<ScanResult> {
 /**
  * Main scanner function trying OpenSSL CLI first, falling back to native TLS.
  */
-export async function scanTarget(host: string, port: number = 443): Promise<ScanResult> {
+export async function scanTarget(
+  host: string,
+  port: number = 443,
+  options?: ScanOptions
+): Promise<ScanResult> {
   try {
-    const result = await scanWithOpenSSL(host, port);
+    const result = await scanWithOpenSSL(host, port, options);
     return result;
   } catch (err: any) {
     // If OpenSSL execution fails (e.g., command not found), fall back to native TLS
     console.warn(`OpenSSL scan failed or was unavailable, falling back to native TLS: ${err.message}`);
-    const nativeResult = await scanWithNativeTLS(host, port);
+    const nativeResult = await scanWithNativeTLS(host, port, options);
     if (!nativeResult.success) {
       nativeResult.error = nativeResult.error || err.message;
     }

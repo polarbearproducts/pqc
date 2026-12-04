@@ -7,6 +7,9 @@ export interface CnsaFinding {
     | 'cipher'
     | 'mac'
     | 'host_key'
+    | 'dnskey'
+    | 'ds_digest'
+    | 'rrsig'
     | 'certificate_key'
     | 'certificate_signature';
   algorithm: string;
@@ -826,6 +829,266 @@ export function assessSshCnsaCompliance(input: {
     summary = `SSH server advertises ${disallowedAlgorithms.length} algorithm(s) not approved in CNSA 1.0 or CNSA 2.0.`;
   } else {
     summary = 'SSH algorithms could not be evaluated.';
+  }
+
+  return {
+    overallLevel,
+    summary,
+    findings,
+    disallowedAlgorithms
+  };
+}
+
+export const DNSSEC_ALGORITHM_NAMES: Record<number, string> = {
+  1: 'RSAMD5',
+  3: 'DSA',
+  5: 'RSASHA1',
+  6: 'DSA-NSEC3-SHA1',
+  7: 'RSASHA1-NSEC3-SHA1',
+  8: 'RSASHA256',
+  10: 'RSASHA512',
+  12: 'ECC-GOST',
+  13: 'ECDSAP256SHA256',
+  14: 'ECDSAP384SHA384',
+  15: 'ED25519',
+  16: 'ED448',
+  17: 'SM2SM3',
+  23: 'ECC-GOST12',
+  253: 'PRIVATEDNS',
+  254: 'PRIVATEOID'
+};
+
+export const DNSSEC_DIGEST_NAMES: Record<number, string> = {
+  1: 'SHA-1',
+  2: 'SHA-256',
+  3: 'GOST R 34.11-94',
+  4: 'SHA-384'
+};
+
+/**
+ * Evaluate a DNSSEC DNSKEY or RRSIG algorithm against CNSA 1.0 and CNSA 2.0.
+ */
+export function evaluateDnssecAlgorithm(
+  algId: number,
+  category: 'dnskey' | 'rrsig' = 'dnskey',
+  keyBits?: number | null,
+  target?: string
+): CnsaFinding {
+  const baseName = DNSSEC_ALGORITHM_NAMES[algId] || `ALG-${algId}`;
+  const display = keyBits ? `${baseName} (${keyBits}-bit)` : baseName;
+
+  // CNSA 1.0: ECDSA P-384 with SHA-384
+  if (algId === 14) {
+    return {
+      category,
+      algorithm: display,
+      level: 'CNSA_1_0',
+      reason: 'ECDSAP384SHA384 meets CNSA 1.0 classical requirements; awaiting standardized IETF PQC DNSSEC for CNSA 2.0.',
+      target
+    };
+  }
+
+  // CNSA 1.0: RSA-SHA512 >= 3072 bits
+  if (algId === 10) {
+    if (keyBits !== undefined && keyBits !== null) {
+      if (keyBits >= 3072) {
+        return {
+          category,
+          algorithm: display,
+          level: 'CNSA_1_0',
+          reason: `RSASHA512 (${keyBits}-bit) meets CNSA 1.0 (>= 3072-bit RSA + SHA-512); awaiting standardized PQC DNSSEC for CNSA 2.0.`,
+          target
+        };
+      }
+      return {
+        category,
+        algorithm: display,
+        level: 'NON_COMPLIANT',
+        reason: `RSASHA512 key size (${keyBits}-bit) is below the CNSA 1.0 minimum of 3072 bits.`,
+        target
+      };
+    }
+    return {
+      category,
+      algorithm: display,
+      level: 'CNSA_1_0',
+      reason: 'RSASHA512 signature meets CNSA 1.0 provided the signing RSA key is >= 3072 bits.',
+      target
+    };
+  }
+
+  if (algId === 13) {
+    return {
+      category,
+      algorithm: display,
+      level: 'NON_COMPLIANT',
+      reason: 'ECDSAP256SHA256 uses P-256 and SHA-256 (CNSA 1.0 requires P-384 + SHA-384).',
+      target
+    };
+  }
+
+  if (algId === 15 || algId === 16) {
+    return {
+      category,
+      algorithm: display,
+      level: 'NON_COMPLIANT',
+      reason: `EdDSA (${baseName}) is not approved in CNSA 1.0 or CNSA 2.0.`,
+      target
+    };
+  }
+
+  if (algId === 8) {
+    return {
+      category,
+      algorithm: display,
+      level: 'NON_COMPLIANT',
+      reason: 'RSASHA256 uses SHA-256 (CNSA requires SHA-384 or SHA-512 and >= 3072-bit RSA).',
+      target
+    };
+  }
+
+  if (algId === 3 || algId === 6) {
+    return {
+      category,
+      algorithm: display,
+      level: 'NON_COMPLIANT',
+      reason: `DSA (${baseName}) is explicitly disallowed in CNSA 1.0 and CNSA 2.0.`,
+      target
+    };
+  }
+
+  if (algId === 1 || algId === 5 || algId === 7) {
+    return {
+      category,
+      algorithm: display,
+      level: 'NON_COMPLIANT',
+      reason: `Deprecated hash/algorithm (${baseName}) using MD5/SHA-1 is prohibited in CNSA 1.0 and CNSA 2.0.`,
+      target
+    };
+  }
+
+  return {
+    category,
+    algorithm: display,
+    level: 'NON_COMPLIANT',
+    reason: `DNSSEC algorithm (${display}) is not on the CNSA 1.0 or CNSA 2.0 approved list.`,
+    target
+  };
+}
+
+/**
+ * Evaluate a DNSSEC DS record digest type against CNSA 1.0 / 2.0.
+ */
+export function evaluateDnssecDigest(digestType: number, target?: string): CnsaFinding {
+  const name = DNSSEC_DIGEST_NAMES[digestType] || `DIGEST-${digestType}`;
+
+  if (digestType === 4) {
+    return {
+      category: 'ds_digest',
+      algorithm: `DS ${name}`,
+      level: 'CNSA_2_0',
+      reason: 'SHA-384 DS digest is approved for both CNSA 1.0 and CNSA 2.0.',
+      target
+    };
+  }
+
+  if (digestType === 2) {
+    return {
+      category: 'ds_digest',
+      algorithm: `DS ${name}`,
+      level: 'NON_COMPLIANT',
+      reason: 'SHA-256 DS digest is below CNSA minimum (CNSA requires SHA-384, Digest Type 4).',
+      target
+    };
+  }
+
+  return {
+    category: 'ds_digest',
+    algorithm: `DS ${name}`,
+    level: 'NON_COMPLIANT',
+    reason: `Deprecated or unapproved DS digest (${name}); CNSA requires SHA-384 (Digest Type 4).`,
+    target
+  };
+}
+
+/**
+ * Compute an overall CNSA 1.0 / 2.0 assessment for a DNSSEC scan.
+ */
+export function assessDnssecCnsaCompliance(input: {
+  signed: boolean;
+  dnskeys: Array<{ keyTag: number; role: string; algorithmId: number; keyBits?: number | null }>;
+  dsRecords: Array<{ keyTag: number; algorithmId: number; digestType: number }>;
+  rrsigs: Array<{ typeCovered: string; algorithmId: number; expired: boolean }>;
+}): CnsaAssessment {
+  const findings: CnsaFinding[] = [];
+
+  if (!input.signed || input.dnskeys.length === 0) {
+    return {
+      overallLevel: 'NON_COMPLIANT',
+      summary: 'Zone is not signed with DNSSEC (no DNSKEY records found).',
+      findings: [
+        {
+          category: 'dnskey',
+          algorithm: 'Unsigned Zone',
+          level: 'NON_COMPLIANT',
+          reason: 'DNSSEC is not enabled for this domain; DNS responses lack cryptographic authentication.'
+        }
+      ],
+      disallowedAlgorithms: ['Unsigned Zone']
+    };
+  }
+
+  for (const key of input.dnskeys) {
+    findings.push(
+      evaluateDnssecAlgorithm(key.algorithmId, 'dnskey', key.keyBits, `${key.role} #${key.keyTag}`)
+    );
+  }
+
+  if (input.dsRecords.length === 0) {
+    findings.push({
+      category: 'ds_digest',
+      algorithm: 'Missing DS Record',
+      level: 'NON_COMPLIANT',
+      reason: 'Zone publishes DNSKEY records but has no DS record at the parent zone (incomplete chain of trust).'
+    });
+  } else {
+    for (const ds of input.dsRecords) {
+      findings.push(evaluateDnssecDigest(ds.digestType, `DS #${ds.keyTag}`));
+    }
+  }
+
+  for (const sig of input.rrsigs) {
+    if (sig.expired) {
+      findings.push({
+        category: 'rrsig',
+        algorithm: `${DNSSEC_ALGORITHM_NAMES[sig.algorithmId] || `ALG-${sig.algorithmId}`} (Expired)`,
+        level: 'NON_COMPLIANT',
+        reason: `RRSIG covering ${sig.typeCovered} has expired.`,
+        target: `RRSIG ${sig.typeCovered}`
+      });
+    } else {
+      findings.push(evaluateDnssecAlgorithm(sig.algorithmId, 'rrsig', undefined, `RRSIG ${sig.typeCovered}`));
+    }
+  }
+
+  const disallowedAlgorithms = Array.from(
+    new Set(findings.filter((f) => f.level === 'NON_COMPLIANT').map((f) => f.algorithm))
+  );
+
+  let overallLevel: CnsaLevel = 'CNSA_2_0';
+  if (findings.some((f) => f.level === 'NON_COMPLIANT')) {
+    overallLevel = 'NON_COMPLIANT';
+  } else if (findings.some((f) => f.level === 'CNSA_1_0')) {
+    overallLevel = 'CNSA_1_0';
+  }
+
+  let summary = '';
+  if (overallLevel === 'CNSA_2_0') {
+    summary = 'DNSSEC records meet NSA CNSA 2.0 requirements.';
+  } else if (overallLevel === 'CNSA_1_0') {
+    summary = 'DNSSEC zone meets NSA CNSA 1.0 classical requirements (ECDSAP384SHA384 / RSA-3072+ SHA-512 + SHA-384 DS).';
+  } else {
+    summary = `DNSSEC zone has ${disallowedAlgorithms.length} non-CNSA finding(s): ${disallowedAlgorithms.join(', ')}.`;
   }
 
   return {
