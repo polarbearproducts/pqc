@@ -14,6 +14,10 @@ import {
 
 import type { SshScanDetails } from './sshScanner.ts';
 import type { DnssecScanDetails } from './dnssecScanner.ts';
+import { opensslSemaphore, validateHost, validatePort } from './security.ts';
+
+const MAX_STARTTLS_BUFFER_BYTES = 16 * 1024;
+const MAX_STARTTLS_LINES = 100;
 
 export type ScanProtocol =
   | 'tls'
@@ -163,6 +167,8 @@ export function openFtpStartTlsSocket(host: string, port: number, timeoutMs = 45
     socket.setTimeout(timeoutMs);
 
     let buffer = '';
+    let totalBytes = 0;
+    let lineCount = 0;
     let sentAuth = false;
 
     const cleanup = () => {
@@ -184,12 +190,26 @@ export function openFtpStartTlsSocket(host: string, port: number, timeoutMs = 45
     });
 
     socket.on('data', (chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_STARTTLS_BUFFER_BYTES) {
+        cleanup();
+        socket.destroy();
+        reject(new Error('FTPS server response exceeded maximum buffer size'));
+        return;
+      }
+
       buffer += chunk.toString('ascii');
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() || '';
 
       for (const line of lines) {
         if (!line) continue;
+        if (++lineCount > MAX_STARTTLS_LINES) {
+          cleanup();
+          socket.destroy();
+          reject(new Error('FTPS server sent too many pre-TLS lines'));
+          return;
+        }
         // Wait for final line of multi-line FTP reply (NNN<space>...)
         if (!/^\d{3}\s/.test(line)) continue;
         const code = parseInt(line.slice(0, 3), 10);
@@ -201,7 +221,7 @@ export function openFtpStartTlsSocket(host: string, port: number, timeoutMs = 45
           } else {
             cleanup();
             socket.destroy();
-            reject(new Error(`Unexpected FTP greeting: ${line}`));
+            reject(new Error(`Unexpected FTP greeting (code ${code})`));
             return;
           }
         } else {
@@ -212,7 +232,7 @@ export function openFtpStartTlsSocket(host: string, port: number, timeoutMs = 45
           } else {
             cleanup();
             socket.destroy();
-            reject(new Error(`FTP server rejected AUTH TLS: ${line}`));
+            reject(new Error(`FTP server rejected AUTH TLS (code ${code})`));
             return;
           }
         }
@@ -230,6 +250,8 @@ export function openSmtpStartTlsSocket(host: string, port: number, timeoutMs = 4
     socket.setTimeout(timeoutMs);
 
     let buffer = '';
+    let totalBytes = 0;
+    let lineCount = 0;
     let stage: 'greeting' | 'ehlo' | 'starttls' = 'greeting';
 
     const cleanup = () => {
@@ -251,12 +273,26 @@ export function openSmtpStartTlsSocket(host: string, port: number, timeoutMs = 4
     });
 
     socket.on('data', (chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_STARTTLS_BUFFER_BYTES) {
+        cleanup();
+        socket.destroy();
+        reject(new Error('SMTP server response exceeded maximum buffer size'));
+        return;
+      }
+
       buffer += chunk.toString('ascii');
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() || '';
 
       for (const line of lines) {
         if (!line) continue;
+        if (++lineCount > MAX_STARTTLS_LINES) {
+          cleanup();
+          socket.destroy();
+          reject(new Error('SMTP server sent too many pre-TLS lines'));
+          return;
+        }
         // Wait for final line of multi-line SMTP reply (NNN<space>...)
         if (!/^\d{3}\s/.test(line)) continue;
         const code = parseInt(line.slice(0, 3), 10);
@@ -268,7 +304,7 @@ export function openSmtpStartTlsSocket(host: string, port: number, timeoutMs = 4
           } else {
             cleanup();
             socket.destroy();
-            reject(new Error(`Unexpected SMTP greeting: ${line}`));
+            reject(new Error(`Unexpected SMTP greeting (code ${code})`));
             return;
           }
         } else if (stage === 'ehlo') {
@@ -278,7 +314,7 @@ export function openSmtpStartTlsSocket(host: string, port: number, timeoutMs = 4
           } else {
             cleanup();
             socket.destroy();
-            reject(new Error(`SMTP EHLO failed: ${line}`));
+            reject(new Error(`SMTP EHLO failed (code ${code})`));
             return;
           }
         } else if (stage === 'starttls') {
@@ -289,7 +325,7 @@ export function openSmtpStartTlsSocket(host: string, port: number, timeoutMs = 4
           } else {
             cleanup();
             socket.destroy();
-            reject(new Error(`SMTP server rejected STARTTLS: ${line}`));
+            reject(new Error(`SMTP server rejected STARTTLS (code ${code})`));
             return;
           }
         }
@@ -299,19 +335,23 @@ export function openSmtpStartTlsSocket(host: string, port: number, timeoutMs = 4
 }
 
 /**
- * Execute an `openssl s_client` probe safely with stdin closed and a strict timeout.
+ * Execute an `openssl s_client` probe safely with stdin closed, a strict timeout,
+ * and global subprocess concurrency capping.
  */
 function runOpenSSLProbe(args: string[], timeoutMs = 4000): Promise<{ ok: boolean; stdout: string; stderr: string }> {
-  return new Promise((resolve) => {
-    const child = execFile('openssl', ['s_client', ...args], { timeout: timeoutMs }, (error, stdout, stderr) => {
-      resolve({
-        ok: !error,
-        stdout: stdout || '',
-        stderr: stderr || ''
-      });
-    });
-    child.stdin?.end();
-  });
+  return opensslSemaphore.run(
+    () =>
+      new Promise((resolve) => {
+        const child = execFile('openssl', ['s_client', ...args], { timeout: timeoutMs }, (error, stdout, stderr) => {
+          resolve({
+            ok: !error,
+            stdout: stdout || '',
+            stderr: stderr || ''
+          });
+        });
+        child.stdin?.end();
+      })
+  );
 }
 
 /**
@@ -543,183 +583,180 @@ async function probeGroupsWithNativeTLS(host: string, port: number): Promise<Gro
 /**
  * Perform a PQC scanning probe using the OpenSSL CLI tool.
  */
-function scanWithOpenSSL(host: string, port: number, options?: ScanOptions): Promise<ScanResult> {
-  return new Promise((resolve, reject) => {
-    // Avoid command injection by validating host
-    const sanitizedHost = host.trim().replace(/[^a-zA-Z0-9\.\-_]/g, '');
-    const sanitizedPort = Number(port);
-    
-    if (!sanitizedHost || isNaN(sanitizedPort)) {
-      return reject(new Error('Invalid host or port specified'));
+async function scanWithOpenSSL(host: string, port: number, options?: ScanOptions): Promise<ScanResult> {
+  const sanitizedHost = validateHost(host);
+  const sanitizedPort = validatePort(port);
+
+  if (!sanitizedHost || sanitizedPort === null) {
+    throw new Error('Invalid host or port specified');
+  }
+
+  const args = buildOpenSSLArgs(sanitizedHost, sanitizedPort, ['-verify', '5'], options?.starttls);
+  const { ok, stdout, stderr } = await runOpenSSLProbe(args, 8000);
+
+  if (!ok && !stdout.includes('Cipher is')) {
+    const cleanReason = stderr.split('\n')[0]?.trim().slice(0, 200) || 'OpenSSL TLS handshake failed';
+    throw new Error(cleanReason);
+  }
+
+  const result: ScanResult = {
+    host: sanitizedHost,
+    port: sanitizedPort,
+    protocol: options?.protocol || 'tls',
+    success: true,
+    isPqcKeyExchange: false,
+    isPqcCertificate: false,
+    isQuantumReady: false,
+    isHybrid: false,
+    certificates: []
+  };
+
+  // Parse output line by line
+  const lines = stdout.split('\n');
+  let currentCert: Partial<CertificateInfo> = {};
+  let insideChain = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+
+    // Detect certificate chain start
+    if (trimmed.startsWith('Certificate chain')) {
+      insideChain = true;
+      continue;
     }
 
-    const args = buildOpenSSLArgs(sanitizedHost, sanitizedPort, ['-verify', '5'], options?.starttls);
-    const child = execFile('openssl', ['s_client', ...args], { timeout: 8000 }, (error, stdout, stderr) => {
-      if (error && !stdout.includes('Cipher is')) {
-        return reject(new Error(stderr?.trim() || error.message));
+    // Parse certificate chain items
+    if (insideChain) {
+      if (trimmed.startsWith('---')) {
+        // End of chain or segment
+        if (currentCert.subject) {
+          result.certificates.push(currentCert as CertificateInfo);
+          currentCert = {};
+        }
+        insideChain = false;
+        continue;
       }
 
-      const result: ScanResult = {
-        host: sanitizedHost,
-        port: sanitizedPort,
-        protocol: options?.protocol || 'tls',
-        success: true,
-        isPqcKeyExchange: false,
-        isPqcCertificate: false,
-        isQuantumReady: false,
-        isHybrid: false,
-        certificates: []
-      };
-
-      // Parse output line by line
-      const lines = stdout.split('\n');
-      let currentCert: Partial<CertificateInfo> = {};
-      let insideChain = false;
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-
-        // Detect certificate chain start
-        if (trimmed.startsWith('Certificate chain')) {
-          insideChain = true;
-          continue;
+      // Certificate chain details
+      // Match index and subject: "0 s:CN = cloudflare.com" or similar
+      const subjMatch = trimmed.match(/^\d+\s+s:(.+)$/);
+      if (subjMatch) {
+        if (currentCert.subject) {
+          result.certificates.push(currentCert as CertificateInfo);
+          currentCert = {};
         }
-
-        // Parse certificate chain items
-        if (insideChain) {
-          if (trimmed.startsWith('---')) {
-            // End of chain or segment
-            if (currentCert.subject) {
-              result.certificates.push(currentCert as CertificateInfo);
-              currentCert = {};
-            }
-            insideChain = false;
-            continue;
-          }
-
-          // Certificate chain details
-          // Match index and subject: "0 s:CN = cloudflare.com" or similar
-          const subjMatch = trimmed.match(/^\d+\s+s:(.+)$/);
-          if (subjMatch) {
-            if (currentCert.subject) {
-              result.certificates.push(currentCert as CertificateInfo);
-              currentCert = {};
-            }
-            currentCert.subject = subjMatch[1].trim();
-            continue;
-          }
-
-          // Match issuer: "i:C = US, O = Google Trust Services, CN = WE1"
-          const issuerMatch = trimmed.match(/^i:(.+)$/);
-          if (issuerMatch && currentCert.subject) {
-            currentCert.issuer = issuerMatch[1].trim();
-            continue;
-          }
-
-          // Match public key and signature algorithm:
-          // e.g. "a:PKEY: EC, (prime256v1); sigalg: ecdsa-with-SHA256"
-          // or   "a:PKEY: rsaEncryption, 2048 (bit); sigalg: RSA-SHA256"
-          const algoMatch = trimmed.match(/^a:PKEY:\s*([^;]+);\s*sigalg:\s*(.+)$/);
-          if (algoMatch && currentCert.subject) {
-            currentCert.publicKeyAlgorithm = algoMatch[1].trim();
-            currentCert.signatureAlgorithm = algoMatch[2].trim();
-            currentCert.isPqc = isPqcCertAlg(currentCert.signatureAlgorithm) || isPqcCertAlg(currentCert.publicKeyAlgorithm);
-            continue;
-          }
-
-          // Match validity: "v:NotBefore: May 10 21:14:06 2026 GMT; NotAfter: Aug  8 22:14:02 2026 GMT"
-          const validityMatch = trimmed.match(/^v:NotBefore:\s*([^;]+);\s*NotAfter:\s*(.+)$/);
-          if (validityMatch && currentCert.subject) {
-            currentCert.validFrom = validityMatch[1].trim();
-            currentCert.validTo = validityMatch[2].trim();
-            continue;
-          }
-        }
-
-        // Parse TLS negotiation info
-        // Protocol: "Protocol: TLSv1.3"
-        const protoMatch = trimmed.match(/^Protocol:\s*(.+)$/i);
-        if (protoMatch) {
-          result.tlsVersion = protoMatch[1].trim();
-          continue;
-        }
-
-        // Cipher: "New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384"
-        const cipherMatch = trimmed.match(/Cipher is\s*(\S+)/i);
-        if (cipherMatch) {
-          result.cipher = cipherMatch[1].trim();
-          continue;
-        }
-
-        // Key Exchange Group (TLS 1.3): "Negotiated TLS1.3 group: X25519MLKEM768"
-        const groupMatch = trimmed.match(/^Negotiated TLS1.3 group:\s*(\S+)$/i);
-        if (groupMatch) {
-          result.keyExchangeGroup = groupMatch[1].trim();
-          continue;
-        }
-
-        // Temp Key (TLS 1.2 or TLS 1.3 fallback): "Temp Key: ECDH, P-256, 256 bits"
-        const tempKeyMatch = trimmed.match(/^Temp Key:\s*(.+)$/i);
-        if (tempKeyMatch) {
-          result.keyExchangeGroup = tempKeyMatch[1].trim();
-          continue;
-        }
+        currentCert.subject = subjMatch[1].trim();
+        continue;
       }
 
-      // Cleanup remaining cert
-      if (currentCert.subject) {
-        result.certificates.push(currentCert as CertificateInfo);
+      // Match issuer: "i:C = US, O = Google Trust Services, CN = WE1"
+      const issuerMatch = trimmed.match(/^i:(.+)$/);
+      if (issuerMatch && currentCert.subject) {
+        currentCert.issuer = issuerMatch[1].trim();
+        continue;
       }
 
-      // Map security categories
-      result.isPqcKeyExchange = isPqcGroup(result.keyExchangeGroup);
-      result.isPqcCertificate = result.certificates.some(c => c.isPqc);
-      
-      // Let's check hybrid status (Hybrid means key exchange has PQC hybrid group, e.g. X25519MLKEM768, while certificate might still be classic)
-      result.isHybrid = result.isPqcKeyExchange && !result.isPqcCertificate;
-      result.isQuantumReady = result.isPqcKeyExchange && result.isPqcCertificate;
+      // Match public key and signature algorithm:
+      // e.g. "a:PKEY: EC, (prime256v1); sigalg: ecdsa-with-SHA256"
+      // or   "a:PKEY: rsaEncryption, 2048 (bit); sigalg: RSA-SHA256"
+      const algoMatch = trimmed.match(/^a:PKEY:\s*([^;]+);\s*sigalg:\s*(.+)$/);
+      if (algoMatch && currentCert.subject) {
+        currentCert.publicKeyAlgorithm = algoMatch[1].trim();
+        currentCert.signatureAlgorithm = algoMatch[2].trim();
+        currentCert.isPqc = isPqcCertAlg(currentCert.signatureAlgorithm) || isPqcCertAlg(currentCert.publicKeyAlgorithm);
+        continue;
+      }
 
-      // Enumerate all supported TLS versions & key exchange groups in parallel
-      Promise.all([
-        probeProtocolsWithOpenSSL(sanitizedHost, sanitizedPort, options?.starttls),
-        probeGroupsWithOpenSSL(sanitizedHost, sanitizedPort, result.keyExchangeGroup, options?.starttls)
-      ]).then(([protocolSupport, groupSupport]) => {
-        result.protocolSupport = protocolSupport;
-        result.groupSupport = groupSupport;
+      // Match validity: "v:NotBefore: May 10 21:14:06 2026 GMT; NotAfter: Aug  8 22:14:02 2026 GMT"
+      const validityMatch = trimmed.match(/^v:NotBefore:\s*([^;]+);\s*NotAfter:\s*(.+)$/);
+      if (validityMatch && currentCert.subject) {
+        currentCert.validFrom = validityMatch[1].trim();
+        currentCert.validTo = validityMatch[2].trim();
+        continue;
+      }
+    }
 
-        const supportedProtocols = protocolSupport
-          .filter((p) => p.status === 'supported')
-          .map((p) => p.version);
-        const supportedGroups = groupSupport
-          .filter((g) => g.status === 'supported')
-          .map((g) => g.group);
+    // Parse TLS negotiation info
+    // Protocol: "Protocol: TLSv1.3"
+    const protoMatch = trimmed.match(/^Protocol:\s*(.+)$/i);
+    if (protoMatch) {
+      result.tlsVersion = protoMatch[1].trim();
+      continue;
+    }
 
-        // If any supported group is PQC, reflect it in PQC status
-        if (!result.isPqcKeyExchange && supportedGroups.some((g) => isPqcGroup(g))) {
-          result.isPqcKeyExchange = true;
-          result.isHybrid = !result.isPqcCertificate;
-          result.isQuantumReady = result.isPqcCertificate;
-        }
+    // Cipher: "New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384"
+    const cipherMatch = trimmed.match(/Cipher is\s*(\S+)/i);
+    if (cipherMatch) {
+      result.cipher = cipherMatch[1].trim();
+      continue;
+    }
 
-        // Attach per-certificate and overall CNSA 1.0 / 2.0 compliance assessment
-        result.certificates.forEach((cert) => {
-          cert.cnsaKeyLevel = evaluateCertificateKey(cert.publicKeyAlgorithm).level;
-          cert.cnsaSignatureLevel = evaluateCertificateSignature(cert.signatureAlgorithm).level;
-        });
-        result.cnsa = assessCnsaCompliance({
-          tlsVersion: result.tlsVersion,
-          cipher: result.cipher,
-          keyExchangeGroup: result.keyExchangeGroup,
-          supportedProtocols,
-          supportedGroups,
-          certificates: result.certificates
-        });
+    // Key Exchange Group (TLS 1.3): "Negotiated TLS1.3 group: X25519MLKEM768"
+    const groupMatch = trimmed.match(/^Negotiated TLS1.3 group:\s*(\S+)$/i);
+    if (groupMatch) {
+      result.keyExchangeGroup = groupMatch[1].trim();
+      continue;
+    }
 
-        resolve(result);
-      });
-    });
-    child.stdin?.end();
+    // Temp Key (TLS 1.2 or TLS 1.3 fallback): "Temp Key: ECDH, P-256, 256 bits"
+    const tempKeyMatch = trimmed.match(/^Temp Key:\s*(.+)$/i);
+    if (tempKeyMatch) {
+      result.keyExchangeGroup = tempKeyMatch[1].trim();
+      continue;
+    }
+  }
+
+  // Cleanup remaining cert
+  if (currentCert.subject) {
+    result.certificates.push(currentCert as CertificateInfo);
+  }
+
+  // Map security categories (require every certificate in the chain to be PQC for full quantum-ready status)
+  result.isPqcKeyExchange = isPqcGroup(result.keyExchangeGroup);
+  result.isPqcCertificate = result.certificates.length > 0 && result.certificates.every((c) => c.isPqc);
+
+  // Hybrid means key exchange has PQC hybrid group while certificate chain is not fully PQC
+  result.isHybrid = result.isPqcKeyExchange && !result.isPqcCertificate;
+  result.isQuantumReady = result.isPqcKeyExchange && result.isPqcCertificate;
+
+  // Enumerate all supported TLS versions & key exchange groups in parallel
+  const [protocolSupport, groupSupport] = await Promise.all([
+    probeProtocolsWithOpenSSL(sanitizedHost, sanitizedPort, options?.starttls),
+    probeGroupsWithOpenSSL(sanitizedHost, sanitizedPort, result.keyExchangeGroup, options?.starttls)
+  ]);
+
+  result.protocolSupport = protocolSupport;
+  result.groupSupport = groupSupport;
+
+  const supportedProtocols = protocolSupport
+    .filter((p) => p.status === 'supported')
+    .map((p) => p.version);
+  const supportedGroups = groupSupport
+    .filter((g) => g.status === 'supported')
+    .map((g) => g.group);
+
+  // If any supported group is PQC, reflect it in PQC status
+  if (!result.isPqcKeyExchange && supportedGroups.some((g) => isPqcGroup(g))) {
+    result.isPqcKeyExchange = true;
+    result.isHybrid = !result.isPqcCertificate;
+    result.isQuantumReady = result.isPqcCertificate;
+  }
+
+  // Attach per-certificate and overall CNSA 1.0 / 2.0 compliance assessment
+  result.certificates.forEach((cert) => {
+    cert.cnsaKeyLevel = evaluateCertificateKey(cert.publicKeyAlgorithm).level;
+    cert.cnsaSignatureLevel = evaluateCertificateSignature(cert.signatureAlgorithm).level;
   });
+  result.cnsa = assessCnsaCompliance({
+    tlsVersion: result.tlsVersion,
+    cipher: result.cipher,
+    keyExchangeGroup: result.keyExchangeGroup,
+    supportedProtocols,
+    supportedGroups,
+    certificates: result.certificates
+  });
+
+  return result;
 }
 
 /**
@@ -849,7 +886,7 @@ async function scanWithNativeTLS(host: string, port: number, options?: ScanOptio
       }
 
       result.isPqcKeyExchange = isPqcGroup(result.keyExchangeGroup);
-      result.isPqcCertificate = result.certificates.some(c => c.isPqc);
+      result.isPqcCertificate = result.certificates.length > 0 && result.certificates.every((c) => c.isPqc);
       result.isHybrid = result.isPqcKeyExchange && !result.isPqcCertificate;
       result.isQuantumReady = result.isPqcKeyExchange && result.isPqcCertificate;
 
@@ -905,13 +942,31 @@ export async function scanTarget(
   port: number = 443,
   options?: ScanOptions
 ): Promise<ScanResult> {
+  const sanitizedHost = validateHost(host);
+  const sanitizedPort = validatePort(port);
+
+  if (!sanitizedHost || sanitizedPort === null) {
+    return {
+      host: typeof host === 'string' ? host.trim().slice(0, 253) : '',
+      port: typeof port === 'number' && Number.isFinite(port) ? port : 0,
+      protocol: options?.protocol || 'tls',
+      success: false,
+      error: 'Invalid host or port specified',
+      isPqcKeyExchange: false,
+      isPqcCertificate: false,
+      isQuantumReady: false,
+      isHybrid: false,
+      certificates: []
+    };
+  }
+
   try {
-    const result = await scanWithOpenSSL(host, port, options);
+    const result = await scanWithOpenSSL(sanitizedHost, sanitizedPort, options);
     return result;
   } catch (err: any) {
     // If OpenSSL execution fails (e.g., command not found), fall back to native TLS
     console.warn(`OpenSSL scan failed or was unavailable, falling back to native TLS: ${err.message}`);
-    const nativeResult = await scanWithNativeTLS(host, port, options);
+    const nativeResult = await scanWithNativeTLS(sanitizedHost, sanitizedPort, options);
     if (!nativeResult.success) {
       nativeResult.error = nativeResult.error || err.message;
     }

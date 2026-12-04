@@ -1,6 +1,12 @@
 import net from 'net';
 import { assessSshCnsaCompliance } from './cnsa.ts';
 import type { ScanResult } from './scanner.ts';
+import { validateHost, validatePort } from './security.ts';
+
+const MAX_SSH_BANNER_BYTES = 8 * 1024;
+const MAX_SSH_PRE_BANNER_LINES = 32;
+const MAX_SSH_TOTAL_BYTES = 128 * 1024;
+const MAX_SSH_PRE_KEX_PACKETS = 16;
 
 export interface SshScanDetails {
   banner: string;
@@ -128,12 +134,12 @@ export function buildSshScanResult(
  */
 export function scanSshTarget(host: string, port: number = 22, timeoutMs = 5000): Promise<ScanResult> {
   return new Promise((resolve) => {
-    const sanitizedHost = host.trim().replace(/[^a-zA-Z0-9.\-_]/g, '');
-    const sanitizedPort = Number(port) || 22;
+    const sanitizedHost = validateHost(host);
+    const sanitizedPort = validatePort(port, 22);
 
     const baseResult: ScanResult = {
-      host: sanitizedHost,
-      port: sanitizedPort,
+      host: sanitizedHost || (typeof host === 'string' ? host.trim().slice(0, 253) : ''),
+      port: sanitizedPort ?? 0,
       protocol: 'ssh',
       success: false,
       isPqcKeyExchange: false,
@@ -143,7 +149,7 @@ export function scanSshTarget(host: string, port: number = 22, timeoutMs = 5000)
       certificates: []
     };
 
-    if (!sanitizedHost || isNaN(sanitizedPort) || sanitizedPort < 1 || sanitizedPort > 65535) {
+    if (!sanitizedHost || sanitizedPort === null) {
       baseResult.error = 'Invalid SSH host or port specified';
       return resolve(baseResult);
     }
@@ -157,6 +163,9 @@ export function scanSshTarget(host: string, port: number = 22, timeoutMs = 5000)
     };
 
     let buffer = Buffer.alloc(0);
+    let totalBytesReceived = 0;
+    let preBannerLines = 0;
+    let packetsSeen = 0;
     let banner: string | null = null;
     let bannerSent = false;
 
@@ -182,10 +191,21 @@ export function scanSshTarget(host: string, port: number = 22, timeoutMs = 5000)
     });
 
     socket.on('data', (chunk: Buffer) => {
+      totalBytesReceived += chunk.length;
+      if (totalBytesReceived > MAX_SSH_TOTAL_BYTES) {
+        baseResult.error = 'SSH server response exceeded maximum allowed bytes';
+        return finish(baseResult);
+      }
+
       buffer = Buffer.concat([buffer, chunk]);
 
       // Step 1: Parse SSH identification banner (may be preceded by pre-banner lines)
       while (banner === null) {
+        if (buffer.length > MAX_SSH_BANNER_BYTES) {
+          baseResult.error = 'SSH banner exceeded maximum allowed size';
+          return finish(baseResult);
+        }
+
         const nlIdx = buffer.indexOf(0x0a); // '\n'
         if (nlIdx === -1) return; // Wait for full line
 
@@ -203,6 +223,9 @@ export function scanSshTarget(host: string, port: number = 22, timeoutMs = 5000)
             baseResult.error = `Legacy SSH protocol banner detected (${banner}); SSH-2.0 is required.`;
             return finish(baseResult);
           }
+        } else if (++preBannerLines > MAX_SSH_PRE_BANNER_LINES) {
+          baseResult.error = 'SSH server sent too many pre-banner lines';
+          return finish(baseResult);
         }
       }
 
@@ -234,6 +257,11 @@ export function scanSshTarget(host: string, port: number = 22, timeoutMs = 5000)
             baseResult.error = err.message || 'Failed to parse SSH_MSG_KEXINIT';
             return finish(baseResult);
           }
+        }
+
+        if (++packetsSeen > MAX_SSH_PRE_KEX_PACKETS) {
+          baseResult.error = 'SSH server did not send KEXINIT within packet limit';
+          return finish(baseResult);
         }
       }
     });

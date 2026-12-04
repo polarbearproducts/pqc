@@ -3,9 +3,18 @@ import { scanTarget, type ScanProtocol, type ScanResult } from '../../lib/scanne
 import { scanSshTarget } from '../../lib/sshScanner';
 import { scanDnssecTarget } from '../../lib/dnssecScanner';
 import { normalizeTargetInput, summarizeBatchResults, type BatchTarget } from '../../lib/batch';
+import {
+  BadRequestError,
+  PayloadTooLargeError,
+  batchRateLimiter,
+  getClientKey,
+  getCorsHeaders,
+  readJsonBodyWithLimit
+} from '../../lib/security';
 
 const MAX_TARGETS = 50;
 const CONCURRENCY = 4;
+const MAX_BATCH_BODY_BYTES = 128 * 1024; // 128 KB
 
 async function runWithConcurrency<T, R>(
   items: T[],
@@ -28,15 +37,41 @@ async function runWithConcurrency<T, R>(
   return results;
 }
 
-export const POST: APIRoute = async ({ request }) => {
+export const OPTIONS: APIRoute = async ({ request }) => {
+  const corsHeaders = getCorsHeaders(request);
+  if (!corsHeaders['Access-Control-Allow-Origin']) {
+    return new Response(null, { status: 403 });
+  }
+  return new Response(null, { status: 204, headers: corsHeaders });
+};
+
+export const POST: APIRoute = async ({ request, clientAddress }) => {
+  const corsHeaders = getCorsHeaders(request);
+
+  const clientKey = getClientKey(request, clientAddress);
+  const rate = batchRateLimiter.check(clientKey);
+  if (!rate.allowed) {
+    return new Response(
+      JSON.stringify({ error: 'Batch scan rate limit exceeded. Please retry later.' }),
+      {
+        status: 429,
+        headers: {
+          'Content-Type': 'application/json',
+          'Retry-After': String(rate.retryAfterSec),
+          ...corsHeaders
+        }
+      }
+    );
+  }
+
   try {
-    const body = await request.json();
+    const body = await readJsonBodyWithLimit<{ targets?: unknown[] }>(request, MAX_BATCH_BODY_BYTES);
     const rawTargets = Array.isArray(body?.targets) ? body.targets : [];
 
     if (rawTargets.length === 0) {
       return new Response(JSON.stringify({ error: 'No scan targets provided.' }), {
         status: 400,
-        headers: { 'Content-Type': 'application/json' }
+        headers: { 'Content-Type': 'application/json', ...corsHeaders }
       });
     }
 
@@ -45,19 +80,20 @@ export const POST: APIRoute = async ({ request }) => {
 
     for (const item of rawTargets) {
       if (targets.length >= MAX_TARGETS) break;
-      const hostStr = typeof item === 'string' ? item : String(item?.host || '');
+      const itemObj = typeof item === 'object' && item !== null ? (item as Record<string, unknown>) : null;
+      const hostStr = typeof item === 'string' ? item : String(itemObj?.host || '');
       const explicitProto: ScanProtocol | undefined =
-        typeof item === 'object' &&
-        (item?.protocol === 'ssh' ||
-          item?.protocol === 'dnssec' ||
-          item?.protocol === 'dot' ||
-          item?.protocol === 'doh' ||
-          item?.protocol === 'ftps' ||
-          item?.protocol === 'ftps-implicit' ||
-          item?.protocol === 'smtp' ||
-          item?.protocol === 'smtps' ||
-          item?.protocol === 'tls')
-          ? item.protocol
+        itemObj &&
+        (itemObj.protocol === 'ssh' ||
+          itemObj.protocol === 'dnssec' ||
+          itemObj.protocol === 'dot' ||
+          itemObj.protocol === 'doh' ||
+          itemObj.protocol === 'ftps' ||
+          itemObj.protocol === 'ftps-implicit' ||
+          itemObj.protocol === 'smtp' ||
+          itemObj.protocol === 'smtps' ||
+          itemObj.protocol === 'tls')
+          ? itemObj.protocol
           : undefined;
       const fallbackPort =
         explicitProto === 'ssh'
@@ -75,7 +111,7 @@ export const POST: APIRoute = async ({ request }) => {
                     : explicitProto === 'smtps'
                       ? 465
                       : 443;
-      const portNum = typeof item === 'object' && item?.port ? Number(item.port) : fallbackPort;
+      const portNum = itemObj?.port ? Number(itemObj.port) : fallbackPort;
       const normalized = normalizeTargetInput(hostStr, isNaN(portNum) ? fallbackPort : portNum, explicitProto);
       if (!normalized) continue;
       const key = `${normalized.protocol || 'tls'}://${normalized.host.toLowerCase()}:${normalized.port}`;
@@ -88,7 +124,7 @@ export const POST: APIRoute = async ({ request }) => {
     if (targets.length === 0) {
       return new Response(JSON.stringify({ error: 'No valid host targets found in request.' }), {
         status: 400,
-        headers: { 'Content-Type': 'application/json' }
+        headers: { 'Content-Type': 'application/json', ...corsHeaders }
       });
     }
 
@@ -115,14 +151,27 @@ export const POST: APIRoute = async ({ request }) => {
         status: 200,
         headers: {
           'Content-Type': 'application/json',
-          'Access-Control-Allow-Origin': '*'
+          ...corsHeaders
         }
       }
     );
-  } catch (err: any) {
-    return new Response(JSON.stringify({ error: err.message || 'Batch scan failed' }), {
+  } catch (err: unknown) {
+    if (err instanceof PayloadTooLargeError) {
+      return new Response(JSON.stringify({ error: err.message }), {
+        status: 413,
+        headers: { 'Content-Type': 'application/json', ...corsHeaders }
+      });
+    }
+    if (err instanceof BadRequestError) {
+      return new Response(JSON.stringify({ error: err.message }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json', ...corsHeaders }
+      });
+    }
+    console.error('[api/batch-scan] Unhandled batch scan error:', err);
+    return new Response(JSON.stringify({ error: 'An internal error occurred during batch scan.' }), {
       status: 500,
-      headers: { 'Content-Type': 'application/json' }
+      headers: { 'Content-Type': 'application/json', ...corsHeaders }
     });
   }
 };

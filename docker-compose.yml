@@ -5,9 +5,19 @@ services:
       dockerfile: Dockerfile
     container_name: pqc-preparedness-tester
     ports:
-      - "4321:4321"
+      # Bind to localhost by default; place behind an authenticating reverse proxy before exposing to a LAN/WAN
+      - "127.0.0.1:4321:4321"
     environment:
       - NODE_ENV=production
       - HOST=0.0.0.0
       - PORT=4321
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 512m
     restart: unless-stopped

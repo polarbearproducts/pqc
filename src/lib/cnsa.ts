@@ -240,6 +240,15 @@ export function evaluateCipherSuite(cipher?: string): CnsaFinding {
   };
 }
 
+function isLmsAlgorithm(rawNormalized: string, compact: string): boolean {
+  return (
+    /\blms\b/.test(rawNormalized) ||
+    compact === 'lms' ||
+    compact.includes('hsslms') ||
+    compact.includes('lmots')
+  );
+}
+
 /**
  * Evaluate a certificate's public key algorithm against CNSA 1.0 / 2.0.
  */
@@ -249,7 +258,7 @@ export function evaluateCertificateKey(publicKeyAlgorithm: string, target?: stri
   const compact = k.replace(/[^a-z0-9]/g, '');
 
   // CNSA 2.0 approved signature/certificate keys: ML-DSA-87, LMS, XMSS
-  if (compact.includes('mldsa87') || compact.includes('lms') || compact.includes('xmss')) {
+  if (compact.includes('mldsa87') || isLmsAlgorithm(k, compact) || compact.includes('xmss')) {
     return {
       category: 'certificate_key',
       algorithm: raw,
@@ -387,7 +396,7 @@ export function evaluateCertificateSignature(signatureAlgorithm: string, target?
   const compact = s.replace(/[^a-z0-9]/g, '');
 
   // CNSA 2.0 PQC signatures
-  if (compact.includes('mldsa87') || compact.includes('lms') || compact.includes('xmss')) {
+  if (compact.includes('mldsa87') || isLmsAlgorithm(s, compact) || compact.includes('xmss')) {
     return {
       category: 'certificate_signature',
       algorithm: raw,
@@ -493,10 +502,12 @@ export function assessCnsaCompliance(input: {
   keyExchangeGroup?: string;
   supportedProtocols?: string[];
   supportedGroups?: string[];
+  nowMs?: number;
   certificates: Array<{
     subject: string;
     publicKeyAlgorithm: string;
     signatureAlgorithm: string;
+    validTo?: string;
   }>;
 }): CnsaAssessment {
   const findings: CnsaFinding[] = [];
@@ -523,11 +534,24 @@ export function assessCnsaCompliance(input: {
 
   findings.push(evaluateCipherSuite(input.cipher));
 
+  const nowMs = input.nowMs ?? Date.now();
   input.certificates.forEach((cert, idx) => {
     const cnMatch = cert.subject.match(/CN\s*=\s*([^,]+)/);
     const label = `[${idx}] ${cnMatch ? cnMatch[1].trim() : cert.subject}`;
     findings.push(evaluateCertificateKey(cert.publicKeyAlgorithm, label));
     findings.push(evaluateCertificateSignature(cert.signatureAlgorithm, label));
+    if (cert.validTo) {
+      const expiresAt = Date.parse(cert.validTo);
+      if (!Number.isNaN(expiresAt) && expiresAt < nowMs) {
+        findings.push({
+          category: 'certificate_signature',
+          algorithm: `Expired Certificate (${cert.validTo})`,
+          level: 'NON_COMPLIANT',
+          reason: `Certificate expired on ${cert.validTo}.`,
+          target: label
+        });
+      }
+    }
   });
 
   const disallowedAlgorithms = Array.from(
@@ -663,7 +687,7 @@ export function evaluateSshHostKey(alg: string): CnsaFinding {
   const a = normalize(raw);
   const compact = a.replace(/[^a-z0-9]/g, '');
 
-  if (compact.includes('mldsa87') || compact.includes('lms') || compact.includes('xmss')) {
+  if (compact.includes('mldsa87') || isLmsAlgorithm(a, compact) || compact.includes('xmss')) {
     return {
       category: 'host_key',
       algorithm: raw,

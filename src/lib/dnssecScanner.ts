@@ -1,12 +1,17 @@
 import dgram from 'dgram';
 import net from 'net';
 import dns from 'dns';
+import { randomInt } from 'crypto';
 import {
   assessDnssecCnsaCompliance,
   DNSSEC_ALGORITHM_NAMES,
   DNSSEC_DIGEST_NAMES
 } from './cnsa.ts';
 import type { ScanResult } from './scanner.ts';
+import { isValidIpAddress, validateHost, validatePort, validateResolver } from './security.ts';
+
+const MAX_DNS_TCP_BYTES = 65537; // 2-byte length prefix + max 65535-byte DNS message
+const MAX_DNS_DOH_BYTES = 65536;
 
 export interface DnskeyRecord {
   flags: number;
@@ -112,10 +117,16 @@ export function extractRsaKeyBits(publicKeyBytes: Buffer): number | null {
 export function encodeDnsName(domain: string): Buffer {
   const cleaned = domain.replace(/\.$/, '');
   if (!cleaned) return Buffer.from([0]);
+  if (cleaned.length > 253) {
+    throw new Error('DNS domain name exceeds 253 characters');
+  }
   const labels = cleaned.split('.').filter(Boolean);
   const parts: Buffer[] = [];
   for (const label of labels) {
     const buf = Buffer.from(label, 'ascii');
+    if (buf.length === 0 || buf.length > 63) {
+      throw new Error(`Invalid DNS label length (${buf.length}); must be 1..63 bytes`);
+    }
     parts.push(Buffer.from([buf.length]), buf);
   }
   parts.push(Buffer.from([0]));
@@ -158,7 +169,7 @@ export function decodeDnsName(msg: Buffer, offset: number): { name: string; next
 /**
  * Build an RFC 1035 + EDNS0 (DO=1) DNS query packet.
  */
-export function buildDnsQuery(domain: string, qtype: number, id = Math.floor(Math.random() * 65535)): Buffer {
+export function buildDnsQuery(domain: string, qtype: number, id = randomInt(0, 65536)): Buffer {
   const header = Buffer.alloc(12);
   header.writeUInt16BE(id & 0xffff, 0);
   // Flags: RD=1 (0x0100) + AD=1 (0x0020) => 0x0120
@@ -214,7 +225,7 @@ export function parseDnsResponse(msg: Buffer, nowMs = Date.now()): ParsedDnsResp
   let offset = 12;
 
   // Skip questions
-  for (let i = 0; i < qdCount; i++) {
+  for (let i = 0; i < qdCount && offset < msg.length; i++) {
     const decoded = decodeDnsName(msg, offset);
     offset = decoded.nextOffset + 4; // QTYPE + QCLASS
   }
@@ -305,32 +316,69 @@ export function parseDnsResponse(msg: Buffer, nowMs = Date.now()): ParsedDnsResp
   return { rcode, truncated, authenticatedData, dnskeys, dsRecords, rrsigs };
 }
 
+/**
+ * Verify that an incoming UDP DNS packet matches the expected transaction ID,
+ * has QR=1 (response), and originates from the expected resolver port (and IP when literal).
+ */
+export function isMatchingDnsUdpResponse(
+  msg: Buffer,
+  expectedTxId: number,
+  rinfo: { address: string; port: number },
+  expectedResolver: string,
+  expectedPort: number
+): boolean {
+  if (msg.length < 12) return false;
+  if (rinfo.port !== expectedPort) return false;
+  if (isValidIpAddress(expectedResolver)) {
+    const normRemote = rinfo.address.replace(/^::ffff:/i, '').toLowerCase();
+    const normExpected = expectedResolver.replace(/^::ffff:/i, '').toLowerCase();
+    if (normRemote !== normExpected) return false;
+  }
+  const respTxId = msg.readUInt16BE(0);
+  if (respTxId !== expectedTxId) return false;
+  const flags = msg.readUInt16BE(2);
+  if ((flags & 0x8000) === 0) return false; // Must be a response (QR=1)
+  return true;
+}
+
 function queryUdp(packet: Buffer, resolver: string, port: number, timeoutMs = 3500): Promise<Buffer> {
   return new Promise((resolve, reject) => {
+    const expectedTxId = packet.readUInt16BE(0);
     const isIpv6 = resolver.includes(':');
     const socket = dgram.createSocket(isIpv6 ? 'udp6' : 'udp4');
+    let settled = false;
+
+    const finish = (err: Error | null, msg?: Buffer) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        socket.close();
+      } catch {
+        // Already closed
+      }
+      if (err) reject(err);
+      else resolve(msg!);
+    };
+
     const timer = setTimeout(() => {
-      socket.close();
-      reject(new Error('UDP DNS query timed out'));
+      finish(new Error('UDP DNS query timed out'));
     }, timeoutMs);
 
-    socket.once('message', (msg) => {
-      clearTimeout(timer);
-      socket.close();
-      resolve(msg);
+    socket.on('message', (msg, rinfo) => {
+      if (!isMatchingDnsUdpResponse(msg, expectedTxId, rinfo, resolver, port)) {
+        return; // Ignore spoofed / mismatched UDP datagrams
+      }
+      finish(null, msg);
     });
 
     socket.once('error', (err) => {
-      clearTimeout(timer);
-      socket.close();
-      reject(err);
+      finish(err);
     });
 
     socket.send(packet, port, resolver, (err) => {
       if (err) {
-        clearTimeout(timer);
-        socket.close();
-        reject(err);
+        finish(err);
       }
     });
   });
@@ -338,10 +386,20 @@ function queryUdp(packet: Buffer, resolver: string, port: number, timeoutMs = 35
 
 function queryTcp(packet: Buffer, resolver: string, port: number, timeoutMs = 4000): Promise<Buffer> {
   return new Promise((resolve, reject) => {
+    const expectedTxId = packet.readUInt16BE(0);
     const socket = net.createConnection({ host: resolver, port });
     socket.setTimeout(timeoutMs);
 
     let buffer = Buffer.alloc(0);
+    let settled = false;
+
+    const finish = (err: Error | null, msg?: Buffer) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      if (err) reject(err);
+      else resolve(msg!);
+    };
 
     socket.on('connect', () => {
       const lenPrefix = Buffer.alloc(2);
@@ -350,25 +408,30 @@ function queryTcp(packet: Buffer, resolver: string, port: number, timeoutMs = 40
     });
 
     socket.on('data', (chunk: Buffer) => {
+      if (buffer.length + chunk.length > MAX_DNS_TCP_BYTES) {
+        finish(new Error('TCP DNS response exceeded maximum allowed size'));
+        return;
+      }
       buffer = Buffer.concat([buffer, chunk]);
       if (buffer.length >= 2) {
         const expectedLen = buffer.readUInt16BE(0);
         if (buffer.length >= 2 + expectedLen) {
           const msg = buffer.subarray(2, 2 + expectedLen);
-          socket.destroy();
-          resolve(msg);
+          if (msg.length < 12 || msg.readUInt16BE(0) !== expectedTxId || (msg.readUInt16BE(2) & 0x8000) === 0) {
+            finish(new Error('Invalid or mismatched TCP DNS response'));
+            return;
+          }
+          finish(null, msg);
         }
       }
     });
 
     socket.on('timeout', () => {
-      socket.destroy();
-      reject(new Error('TCP DNS query timed out'));
+      finish(new Error('TCP DNS query timed out'));
     });
 
     socket.on('error', (err) => {
-      socket.destroy();
-      reject(err);
+      finish(err);
     });
   });
 }
@@ -389,7 +452,14 @@ async function queryDoh(packet: Buffer, timeoutMs = 4500): Promise<Buffer> {
     if (!res.ok) {
       throw new Error(`DoH resolver returned HTTP ${res.status}`);
     }
+    const contentLength = res.headers.get('content-length');
+    if (contentLength && Number(contentLength) > MAX_DNS_DOH_BYTES) {
+      throw new Error('DoH response exceeded maximum allowed size');
+    }
     const arrayBuf = await res.arrayBuffer();
+    if (arrayBuf.byteLength > MAX_DNS_DOH_BYTES) {
+      throw new Error('DoH response exceeded maximum allowed size');
+    }
     return Buffer.from(arrayBuf);
   } finally {
     clearTimeout(timer);
@@ -401,7 +471,8 @@ async function executeDnsQuery(
   qtype: number,
   resolver: string,
   port: number,
-  allowDohFallback: boolean
+  allowDohFallback: boolean,
+  resolverLabel: string
 ): Promise<{ parsed: ParsedDnsResponse; transport: 'udp' | 'tcp' | 'doh'; resolverUsed: string }> {
   const packet = buildDnsQuery(domain, qtype);
 
@@ -409,16 +480,16 @@ async function executeDnsQuery(
     const udpResp = await queryUdp(packet, resolver, port);
     const parsed = parseDnsResponse(udpResp);
     if (!parsed.truncated) {
-      return { parsed, transport: 'udp', resolverUsed: `${resolver}:${port}` };
+      return { parsed, transport: 'udp', resolverUsed: resolverLabel };
     }
     // Retry over TCP when truncated (common for large DNSKEY responses)
     const tcpResp = await queryTcp(packet, resolver, port);
-    return { parsed: parseDnsResponse(tcpResp), transport: 'tcp', resolverUsed: `${resolver}:${port}` };
+    return { parsed: parseDnsResponse(tcpResp), transport: 'tcp', resolverUsed: resolverLabel };
   } catch {
     // Try TCP directly in case UDP/53 is blocked
     try {
       const tcpResp = await queryTcp(packet, resolver, port);
-      return { parsed: parseDnsResponse(tcpResp), transport: 'tcp', resolverUsed: `${resolver}:${port}` };
+      return { parsed: parseDnsResponse(tcpResp), transport: 'tcp', resolverUsed: resolverLabel };
     } catch (tcpErr) {
       if (!allowDohFallback) {
         throw tcpErr;
@@ -509,12 +580,12 @@ export async function scanDnssecTarget(
   port: number = 53,
   customResolver?: string
 ): Promise<ScanResult> {
-  const sanitizedDomain = domain.trim().replace(/[^a-zA-Z0-9.\-_]/g, '').replace(/\.$/, '');
-  const sanitizedPort = Number(port) || 53;
+  const sanitizedDomain = validateHost(domain);
+  const sanitizedPort = validatePort(port, 53);
 
   const baseError: ScanResult = {
-    host: sanitizedDomain,
-    port: sanitizedPort,
+    host: sanitizedDomain || (typeof domain === 'string' ? domain.trim().slice(0, 253) : ''),
+    port: sanitizedPort ?? 0,
     protocol: 'dnssec',
     success: false,
     isPqcKeyExchange: false,
@@ -524,21 +595,30 @@ export async function scanDnssecTarget(
     certificates: []
   };
 
-  if (!sanitizedDomain) {
-    baseError.error = 'Invalid domain name specified';
+  if (!sanitizedDomain || sanitizedPort === null) {
+    baseError.error = 'Invalid domain name or port specified';
     return baseError;
   }
 
-  const sanitizedResolver = customResolver
-    ? customResolver.trim().replace(/[^a-zA-Z0-9.:]/g, '')
-    : '';
+  let sanitizedResolver = '';
+  if (customResolver && customResolver.trim()) {
+    const validRes = validateResolver(customResolver);
+    if (!validRes) {
+      baseError.error = 'Invalid DNS resolver address specified';
+      return baseError;
+    }
+    sanitizedResolver = validRes;
+  }
+
   const resolver = sanitizedResolver || getSystemDefaultResolver();
   const allowDohFallback = !sanitizedResolver;
+  // Avoid leaking internal host/cloud DNS resolver IPs when using the system default
+  const resolverLabel = sanitizedResolver ? `${sanitizedResolver}:${sanitizedPort}` : 'System Default Resolver';
 
   try {
     const [dnskeyResult, dsResult] = await Promise.all([
-      executeDnsQuery(sanitizedDomain, RR_TYPE_DNSKEY, resolver, sanitizedPort, allowDohFallback),
-      executeDnsQuery(sanitizedDomain, RR_TYPE_DS, resolver, sanitizedPort, allowDohFallback)
+      executeDnsQuery(sanitizedDomain, RR_TYPE_DNSKEY, resolver, sanitizedPort, allowDohFallback, resolverLabel),
+      executeDnsQuery(sanitizedDomain, RR_TYPE_DS, resolver, sanitizedPort, allowDohFallback, resolverLabel)
     ]);
 
     return buildDnssecScanResult(

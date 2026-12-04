@@ -2,8 +2,21 @@ import type { APIRoute } from 'astro';
 import { scanTarget, type ScanProtocol } from '../../lib/scanner';
 import { scanSshTarget } from '../../lib/sshScanner';
 import { scanDnssecTarget } from '../../lib/dnssecScanner';
+import {
+  BadRequestError,
+  PayloadTooLargeError,
+  getClientKey,
+  getCorsHeaders,
+  readJsonBodyWithLimit,
+  scanRateLimiter,
+  validateHost,
+  validatePort,
+  validateResolver
+} from '../../lib/security';
 
-function parseProtocol(raw?: string | null): ScanProtocol {
+const MAX_SCAN_BODY_BYTES = 16 * 1024; // 16 KB
+
+function parseProtocol(raw?: unknown): ScanProtocol {
   if (
     raw === 'ssh' ||
     raw === 'dnssec' ||
@@ -40,31 +53,69 @@ function defaultPortForProtocol(protocol: ScanProtocol): number {
   }
 }
 
-export const ALL: APIRoute = async ({ request, url }) => {
-  let host = '';
-  let protocol: ScanProtocol = 'tls';
-  let port = 443;
-  let resolver = '';
+export const OPTIONS: APIRoute = async ({ request }) => {
+  const corsHeaders = getCorsHeaders(request);
+  if (!corsHeaders['Access-Control-Allow-Origin']) {
+    return new Response(null, { status: 403 });
+  }
+  return new Response(null, { status: 204, headers: corsHeaders });
+};
+
+export const POST: APIRoute = async ({ request, clientAddress }) => {
+  const corsHeaders = getCorsHeaders(request);
+
+  const clientKey = getClientKey(request, clientAddress);
+  const rate = scanRateLimiter.check(clientKey);
+  if (!rate.allowed) {
+    return new Response(
+      JSON.stringify({ error: 'Rate limit exceeded. Please retry later.' }),
+      {
+        status: 429,
+        headers: {
+          'Content-Type': 'application/json',
+          'Retry-After': String(rate.retryAfterSec),
+          ...corsHeaders
+        }
+      }
+    );
+  }
 
   try {
-    if (request.method === 'POST') {
-      const body = await request.json();
-      host = body.host || '';
-      protocol = parseProtocol(body.protocol);
-      port = Number(body.port) || defaultPortForProtocol(protocol);
-      resolver = typeof body.resolver === 'string' ? body.resolver : '';
-    } else {
-      host = url.searchParams.get('host') || '';
-      protocol = parseProtocol(url.searchParams.get('protocol'));
-      port = Number(url.searchParams.get('port')) || defaultPortForProtocol(protocol);
-      resolver = url.searchParams.get('resolver') || '';
-    }
+    const body = await readJsonBodyWithLimit<Record<string, unknown>>(request, MAX_SCAN_BODY_BYTES);
+    const protocol = parseProtocol(body.protocol);
+    const host = validateHost(body.host);
+    const port = validatePort(body.port, defaultPortForProtocol(protocol));
+    const rawResolver = typeof body.resolver === 'string' ? body.resolver.trim() : '';
+    const resolver = rawResolver ? validateResolver(rawResolver) : undefined;
 
     if (!host) {
-      return new Response(JSON.stringify({ error: 'Missing target host parameter' }), {
-        status: 400,
-        headers: { 'Content-Type': 'application/json' }
-      });
+      return new Response(
+        JSON.stringify({ error: 'Invalid or missing target host parameter.' }),
+        {
+          status: 400,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        }
+      );
+    }
+
+    if (port === null) {
+      return new Response(
+        JSON.stringify({ error: 'Invalid target port. Must be an integer between 1 and 65535.' }),
+        {
+          status: 400,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        }
+      );
+    }
+
+    if (rawResolver && !resolver) {
+      return new Response(
+        JSON.stringify({ error: 'Invalid DNS resolver address.' }),
+        {
+          status: 400,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders }
+        }
+      );
     }
 
     // Run the PQC & CNSA scan for the selected protocol
@@ -85,17 +136,26 @@ export const ALL: APIRoute = async ({ request, url }) => {
       status: 200,
       headers: {
         'Content-Type': 'application/json',
-        // Enable CORS for testing
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Headers': 'Content-Type',
-        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS'
+        ...corsHeaders
       }
     });
-
-  } catch (err: any) {
-    return new Response(JSON.stringify({ error: err.message || 'An internal error occurred' }), {
+  } catch (err: unknown) {
+    if (err instanceof PayloadTooLargeError) {
+      return new Response(JSON.stringify({ error: err.message }), {
+        status: 413,
+        headers: { 'Content-Type': 'application/json', ...corsHeaders }
+      });
+    }
+    if (err instanceof BadRequestError) {
+      return new Response(JSON.stringify({ error: err.message }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json', ...corsHeaders }
+      });
+    }
+    console.error('[api/scan] Unhandled scan error:', err);
+    return new Response(JSON.stringify({ error: 'An internal error occurred while scanning the target.' }), {
       status: 500,
-      headers: { 'Content-Type': 'application/json' }
+      headers: { 'Content-Type': 'application/json', ...corsHeaders }
     });
   }
 };

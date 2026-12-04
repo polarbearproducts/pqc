@@ -1,4 +1,5 @@
 import type { ScanProtocol, ScanResult } from './scanner';
+import { validateHost } from './security.ts';
 
 export interface BatchTarget {
   host: string;
@@ -75,8 +76,9 @@ export function normalizeTargetInput(
     // Keep best-effort cleaned string
   }
 
-  cleaned = cleaned.trim().replace(/[^a-zA-Z0-9.\-_]/g, '');
-  if (!cleaned) return null;
+  const validated = validateHost(cleaned);
+  if (!validated) return null;
+  cleaned = validated;
 
   const defaultPort =
     protocol === 'ssh'
@@ -262,10 +264,14 @@ export function parseMultiSiteInput(input: string, defaultPort = 443): BatchTarg
 }
 
 /**
- * Escape a value for RFC 4180 CSV output.
+ * Escape a value for RFC 4180 CSV output and neutralize spreadsheet formula injection.
  */
-function csvEscape(value: unknown): string {
-  const str = value === undefined || value === null ? '' : String(value);
+export function csvEscape(value: unknown): string {
+  let str = value === undefined || value === null ? '' : String(value);
+  // Neutralize Excel/Calc formula prefixes (=, +, -, @, tab, CR) even after leading whitespace
+  if (/^[\t\r]/.test(str) || /^\s*[=+\-@]/.test(str)) {
+    str = `'${str}`;
+  }
   if (/[",\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }
