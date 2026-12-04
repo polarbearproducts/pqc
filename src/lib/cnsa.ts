@@ -1122,3 +1122,24 @@ export function assessDnssecCnsaCompliance(input: {
     disallowedAlgorithms
   };
 }
+
+/**
+ * CNSA assessment for an endpoint that responded in plaintext (no TLS/encryption).
+ */
+export function assessNoEncryptionCnsa(detail?: string): CnsaAssessment {
+  return {
+    overallLevel: 'NON_COMPLIANT',
+    summary: 'Endpoint responded without TLS encryption (plaintext). All traffic is exposed in cleartext.',
+    findings: [
+      {
+        category: 'protocol',
+        algorithm: 'Plaintext (No Encryption)',
+        level: 'NON_COMPLIANT',
+        reason:
+          detail ||
+          'Target port accepted a TCP connection but did not negotiate TLS encryption. Enable TLS 1.3 with CNSA-approved algorithms.'
+      }
+    ],
+    disallowedAlgorithms: ['Plaintext (No Encryption)']
+  };
+}

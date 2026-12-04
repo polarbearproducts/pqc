@@ -4,6 +4,7 @@ import tls from 'tls';
 import { X509Certificate } from 'crypto';
 import {
   assessCnsaCompliance,
+  assessNoEncryptionCnsa,
   evaluateCertificateKey,
   evaluateCertificateSignature,
   evaluateKeyExchange,
@@ -67,6 +68,7 @@ export interface ScanResult {
   port: number;
   protocol?: ScanProtocol;
   success: boolean;
+  isEncrypted?: boolean;
   error?: string;
   tlsVersion?: string;
   cipher?: string;
@@ -151,7 +153,10 @@ export function buildOpenSSLArgs(
   extraArgs: string[] = [],
   starttls?: StartTlsMode
 ): string[] {
-  const args = ['-connect', `${host}:${port}`, '-servername', host];
+  const args = ['-connect', `${host}:${port}`];
+  if (!net.isIP(host)) {
+    args.push('-servername', host);
+  }
   if (starttls) {
     args.push('-starttls', starttls);
   }
@@ -470,7 +475,7 @@ async function probeProtocolsWithNativeTLS(host: string, port: number): Promise<
               {
                 host,
                 port,
-                servername: host,
+                ...(!net.isIP(host) ? { servername: host } : {}),
                 rejectUnauthorized: false,
                 minVersion: probe.nodeVersion,
                 maxVersion: probe.nodeVersion
@@ -535,7 +540,7 @@ async function probeGroupsWithNativeTLS(host: string, port: number): Promise<Gro
               {
                 host,
                 port,
-                servername: host,
+                ...(!net.isIP(host) ? { servername: host } : {}),
                 rejectUnauthorized: false,
                 ecdhCurve: probe.nodeCurve
               },
@@ -581,6 +586,54 @@ async function probeGroupsWithNativeTLS(host: string, port: number): Promise<Gro
 }
 
 /**
+ * Determine whether OpenSSL output indicates a reachable plaintext (non-TLS) service.
+ */
+export function isPlaintextOpenSSLOutput(stdout: string, stderr: string): boolean {
+  const combined = `${stdout}\n${stderr}`;
+  const hasRealCipher = /Cipher is\s+(?!\(NONE\)|0000\b)\S+/i.test(stdout);
+  if (hasRealCipher) return false;
+
+  const connected = /CONNECTED\(/i.test(stdout);
+  const plaintextSignal =
+    /wrong version number|http request|packet length too long|no starttls|didn't find starttls|starttls.*failed|auth tls.*rejected|Cipher is\s+\(NONE\)/i.test(
+      combined
+    );
+  const networkFailure =
+    /Connection refused|Temporary failure in name resolution|Name or service not known|nodename nor servname|Network is unreachable|No route to host|timed out/i.test(
+      combined
+    );
+
+  return (connected || plaintextSignal) && !networkFailure;
+}
+
+/**
+ * Build a standardized ScanResult for an unencrypted (plaintext) endpoint.
+ */
+export function buildNoEncryptionResult(
+  host: string,
+  port: number,
+  protocol: ScanProtocol = 'tls',
+  detail?: string
+): ScanResult {
+  return {
+    host,
+    port,
+    protocol,
+    success: true,
+    isEncrypted: false,
+    tlsVersion: 'None (Plaintext)',
+    cipher: 'None',
+    keyExchangeGroup: 'None',
+    isPqcKeyExchange: false,
+    isPqcCertificate: false,
+    isQuantumReady: false,
+    isHybrid: false,
+    certificates: [],
+    cnsa: assessNoEncryptionCnsa(detail)
+  };
+}
+
+/**
  * Perform a PQC scanning probe using the OpenSSL CLI tool.
  */
 async function scanWithOpenSSL(host: string, port: number, options?: ScanOptions): Promise<ScanResult> {
@@ -593,10 +646,19 @@ async function scanWithOpenSSL(host: string, port: number, options?: ScanOptions
 
   const args = buildOpenSSLArgs(sanitizedHost, sanitizedPort, ['-verify', '5'], options?.starttls);
   const { ok, stdout, stderr } = await runOpenSSLProbe(args, 8000);
+  const hasRealCipher = /Cipher is\s+(?!\(NONE\)|0000\b)\S+/i.test(stdout);
 
-  if (!ok && !stdout.includes('Cipher is')) {
-    const cleanReason = stderr.split('\n')[0]?.trim().slice(0, 200) || 'OpenSSL TLS handshake failed';
-    throw new Error(cleanReason);
+  if (!hasRealCipher) {
+    if (isPlaintextOpenSSLOutput(stdout, stderr)) {
+      const detail = options?.starttls
+        ? `Service responded in plaintext and did not complete ${options.starttls.toUpperCase()} STARTTLS upgrade.`
+        : 'Service accepted a TCP connection but responded in plaintext (no TLS handshake).';
+      return buildNoEncryptionResult(sanitizedHost, sanitizedPort, options?.protocol || 'tls', detail);
+    }
+    if (!ok) {
+      const cleanReason = stderr.split('\n')[0]?.trim().slice(0, 200) || 'OpenSSL TLS handshake failed';
+      throw new Error(cleanReason);
+    }
   }
 
   const result: ScanResult = {
@@ -604,6 +666,7 @@ async function scanWithOpenSSL(host: string, port: number, options?: ScanOptions
     port: sanitizedPort,
     protocol: options?.protocol || 'tls',
     success: true,
+    isEncrypted: true,
     isPqcKeyExchange: false,
     isPqcCertificate: false,
     isQuantumReady: false,
@@ -815,7 +878,7 @@ async function scanWithNativeTLS(host: string, port: number, options?: ScanOptio
 
     const socket = tls.connect({
       ...(startTlsSocket ? { socket: startTlsSocket } : { host, port }),
-      servername: host,
+      ...(!net.isIP(host) ? { servername: host } : {}),
       rejectUnauthorized: false
     }, () => {
       result.success = true;
@@ -920,6 +983,16 @@ async function scanWithNativeTLS(host: string, port: number, options?: ScanOptio
     });
 
     socket.on('error', (err) => {
+      if (/wrong version number|http request|packet length too long/i.test(err.message || '')) {
+        return resolve(
+          buildNoEncryptionResult(
+            host,
+            port,
+            options?.protocol || 'tls',
+            'Service accepted a TCP connection but responded in plaintext (no TLS handshake).'
+          )
+        );
+      }
       result.error = err.message;
       resolve(result);
     });

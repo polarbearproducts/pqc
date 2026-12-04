@@ -285,6 +285,7 @@ export interface BatchSummary {
   quantumReady: number;
   hybrid: number;
   classicOnly: number;
+  noEncryption: number;
   cnsa2: number;
   cnsa1: number;
   cnsaNonCompliant: number;
@@ -298,6 +299,7 @@ export function summarizeBatchResults(results: ScanResult[]): BatchSummary {
     quantumReady: 0,
     hybrid: 0,
     classicOnly: 0,
+    noEncryption: 0,
     cnsa2: 0,
     cnsa1: 0,
     cnsaNonCompliant: 0
@@ -309,7 +311,8 @@ export function summarizeBatchResults(results: ScanResult[]): BatchSummary {
       continue;
     }
     summary.succeeded++;
-    if (r.isQuantumReady) summary.quantumReady++;
+    if (r.isEncrypted === false) summary.noEncryption++;
+    else if (r.isQuantumReady) summary.quantumReady++;
     else if (r.isHybrid) summary.hybrid++;
     else summary.classicOnly++;
 
@@ -361,11 +364,13 @@ export function exportResultsToCsv(results: ScanResult[]): string {
   const rows = results.map((r) => {
     const pqcReadiness = !r.success
       ? 'ERROR'
-      : r.isQuantumReady
-        ? 'QUANTUM_READY'
-        : r.isHybrid
-          ? 'PQC_HYBRID'
-          : 'CLASSIC_ONLY';
+      : r.isEncrypted === false
+        ? 'NO_ENCRYPTION'
+        : r.isQuantumReady
+          ? 'QUANTUM_READY'
+          : r.isHybrid
+            ? 'PQC_HYBRID'
+            : 'CLASSIC_ONLY';
 
     const supportedProtocols = (r.protocolSupport || [])
       .filter((p) => p.status === 'supported')

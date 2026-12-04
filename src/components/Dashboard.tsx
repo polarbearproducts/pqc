@@ -729,8 +729,25 @@ export default function Dashboard() {
                       </td>
                       <td style={{ padding: '0.65rem 0.5rem' }}>
                         {item.success ? (
-                          <span className={`badge ${item.isQuantumReady ? 'badge-success' : item.isHybrid ? 'badge-violet' : 'badge-warning'}`} style={{ fontSize: '0.65rem', padding: '0.18rem 0.5rem' }}>
-                            {item.isQuantumReady ? 'PQC READY' : item.isHybrid ? 'HYBRID' : 'CLASSIC'}
+                          <span
+                            className={`badge ${
+                              item.isEncrypted === false
+                                ? 'badge-error'
+                                : item.isQuantumReady
+                                  ? 'badge-success'
+                                  : item.isHybrid
+                                    ? 'badge-violet'
+                                    : 'badge-warning'
+                            }`}
+                            style={{ fontSize: '0.65rem', padding: '0.18rem 0.5rem' }}
+                          >
+                            {item.isEncrypted === false
+                              ? 'NO ENCRYPTION'
+                              : item.isQuantumReady
+                                ? 'PQC READY'
+                                : item.isHybrid
+                                  ? 'HYBRID'
+                                  : 'CLASSIC'}
                           </span>
                         ) : (
                           '—'
@@ -762,7 +779,21 @@ export default function Dashboard() {
 
       {/* RESULTS DISPLAY PANEL */}
       {result && (
-        <section className="cyber-card" style={{ overflow: 'visible', borderLeftWidth: '4px', borderLeftColor: result.isQuantumReady ? 'var(--success-green)' : result.isHybrid ? 'var(--violet-accent)' : 'var(--warning-amber)' }}>
+        <section
+          className="cyber-card"
+          style={{
+            overflow: 'visible',
+            borderLeftWidth: '4px',
+            borderLeftColor:
+              result.isEncrypted === false
+                ? 'var(--error-red)'
+                : result.isQuantumReady
+                  ? 'var(--success-green)'
+                  : result.isHybrid
+                    ? 'var(--violet-accent)'
+                    : 'var(--warning-amber)'
+          }}
+        >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '1rem', marginBottom: '2rem', borderBottom: '1px solid var(--border-color)', paddingBottom: '1rem' }}>
             <div>
               <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>AUDIT_REPORT_FOR:</span>
@@ -816,6 +847,9 @@ export default function Dashboard() {
                         <li>
                           <strong>CLASSIC ONLY:</strong> Uses only classical ECC/RSA/DH. Even <strong>CNSA 1.0</strong> (P-384 / RSA &ge; 3072) is classical—it protects against current threats, not scaled quantum computers or retroactive decryption.
                         </li>
+                        <li>
+                          <strong>NO ENCRYPTION:</strong> The endpoint accepted a plaintext TCP connection without TLS encryption (e.g., HTTP or cleartext FTP/SMTP). All traffic is exposed in cleartext.
+                        </li>
                       </ul>
                       <div style={{ borderTop: '1px solid var(--border-color)', paddingTop: '0.45rem', color: 'var(--text-muted)', fontSize: '0.72rem' }}>
                         Note: For <strong>DNSSEC</strong>, IETF PQC signature standards are not yet finalized, so <strong>CNSA 1.0 + CLASSIC ONLY</strong> is currently the highest achievable posture.
@@ -823,7 +857,9 @@ export default function Dashboard() {
                     </div>
                   </span>
                 </div>
-                {result.isQuantumReady ? (
+                {result.isEncrypted === false ? (
+                  <span className="badge badge-error" style={{ fontSize: '0.9rem', padding: '0.45rem 0.9rem' }}>NO ENCRYPTION</span>
+                ) : result.isQuantumReady ? (
                   <span className="badge badge-success" style={{ fontSize: '0.9rem', padding: '0.45rem 0.9rem' }}>QUANTUM READY</span>
                 ) : result.isHybrid ? (
                   <span className="badge badge-violet" style={{ fontSize: '0.9rem', padding: '0.45rem 0.9rem' }}>PQC HYBRID</span>
@@ -898,14 +934,16 @@ export default function Dashboard() {
                   </tr>
                   <tr style={{ borderBottom: '1px solid var(--border-color)' }}>
                     <td style={{ padding: '0.75rem 0', color: 'var(--text-secondary)' }}>Key Exchange Group</td>
-                    <td style={{ padding: '0.75rem 0', textAlign: 'right', color: result.isPqcKeyExchange ? 'var(--violet-accent)' : 'var(--warning-amber)' }}>
-                      {result.keyExchangeGroup || 'Classic (ECDH/DH)'}
+                    <td style={{ padding: '0.75rem 0', textAlign: 'right', color: result.isEncrypted === false ? 'var(--error-red)' : result.isPqcKeyExchange ? 'var(--violet-accent)' : 'var(--warning-amber)' }}>
+                      {result.keyExchangeGroup || (result.isEncrypted === false ? 'None' : 'Classic (ECDH/DH)')}
                     </td>
                   </tr>
                   <tr style={{ borderBottom: '1px solid var(--border-color)' }}>
                     <td style={{ padding: '0.75rem 0', color: 'var(--text-secondary)' }}>Key Exchange Category</td>
                     <td style={{ padding: '0.75rem 0', textAlign: 'right' }}>
-                      {result.isPqcKeyExchange ? (
+                      {result.isEncrypted === false ? (
+                        <span style={{ color: 'var(--error-red)' }}>Unencrypted (Plaintext)</span>
+                      ) : result.isPqcKeyExchange ? (
                         <span style={{ color: 'var(--success-green)' }}>Post-Quantum Hybrid</span>
                       ) : (
                         <span style={{ color: 'var(--warning-amber)' }}>Classic Cryptography</span>
@@ -921,7 +959,16 @@ export default function Dashboard() {
               <h3 style={{ fontSize: '1rem', color: 'var(--text-secondary)', fontFamily: 'var(--font-mono)', marginBottom: '1rem' }}>[2] REMEDIATION_ADVISORY</h3>
               
               <div style={{ background: 'rgba(255,255,255,0.02)', border: '1px solid var(--border-color)', borderRadius: '8px', padding: '1rem', fontSize: '0.875rem', lineHeight: '1.5' }}>
-                {result.isQuantumReady ? (
+                {result.isEncrypted === false ? (
+                  <div>
+                    <p style={{ color: 'var(--error-red)', marginBottom: '0.5rem' }}>
+                      <strong>Audit Result: No Encryption (Plaintext).</strong> This endpoint accepted a connection without negotiating TLS encryption. All traffic, headers, and credentials are transmitted in cleartext.
+                    </p>
+                    <p style={{ color: 'var(--text-secondary)', fontSize: '0.8rem' }}>
+                      <strong>Next step:</strong> Terminate TLS 1.3 in front of this service (e.g., via NGINX or a TLS-enabled server) with PQC hybrid key exchange (<b>SecP384r1MLKEM1024</b> / <b>ML-KEM-1024</b>) and disable plaintext access.
+                    </p>
+                  </div>
+                ) : result.isQuantumReady ? (
                   <p style={{ color: 'var(--success-green)' }}>
                     <strong>Audit Result: Excellent.</strong> The target endpoint is fully prepared for the quantum computing era. It negotiates quantum-safe hybrid key exchanges and utilizes next-generation PQC certificate algorithms. No actions are required at this time.
                   </p>

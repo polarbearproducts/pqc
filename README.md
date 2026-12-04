@@ -70,7 +70,12 @@ git clone https://github.com/polarbearproducts/pqc.git
 cd pqc
 docker compose up --build -d
 ```
-Open **`http://localhost:4321`** in your browser.
+Open **`https://localhost:4321`** in your browser.
+
+> **Built-in TLS 1.3 + PQC Encryption:** By default, the containerized server (`server.mjs`) serves **HTTPS (TLS 1.3, `TLS_AES_256_GCM_SHA384`, PQC hybrid KEX)** using an auto-generated self-signed **ECDSA P-384 + SHA-384** certificate (your browser will show a self-signed certificate warning—click *Proceed*).
+> * **Strict CNSA-only KEX:** Set `TLS_STRICT_CNSA=true` to restrict key exchange to `SecP384r1MLKEM1024` / `MLKEM1024` / `secp384r1`.
+> * **Bring Your Own Certificate (BYOC):** Mount your internal CA-signed cert/key and set `TLS_CERT_PATH` and `TLS_KEY_PATH`.
+> * **Run Plaintext HTTP (behind external Ingress/proxy):** Set `DISABLE_TLS=true`.
 
 Verify the OpenSSL version inside the running container:
 ```bash

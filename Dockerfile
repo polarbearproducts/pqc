@@ -40,6 +40,7 @@ RUN apk upgrade --no-cache \
 COPY --from=prod-deps --chown=node:node /app/package*.json ./
 COPY --from=prod-deps --chown=node:node /app/node_modules ./node_modules
 COPY --from=builder --chown=node:node /app/dist ./dist
+COPY --from=builder --chown=node:node /app/server.mjs ./server.mjs
 
 # Drop root privileges to built-in non-root node user (UID 1000)
 USER node
@@ -47,6 +48,6 @@ USER node
 EXPOSE 4321
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:4321/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+  CMD node -e "const m = process.env.DISABLE_TLS === 'true' ? require('http') : require('https'); m.get({ host: '127.0.0.1', port: process.env.PORT || 4321, path: '/', rejectUnauthorized: false }, r => process.exit(r.statusCode < 500 ? 0 : 1)).on('error', () => process.exit(1));"
 
-CMD ["node", "./dist/server/entry.mjs"]
+CMD ["node", "./server.mjs"]

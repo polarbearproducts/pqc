@@ -8,7 +8,7 @@ import {
   parseTargetsCsv,
   summarizeBatchResults
 } from './batch.ts';
-import type { ScanResult } from './scanner.ts';
+import { buildNoEncryptionResult, isPlaintextOpenSSLOutput, type ScanResult } from './scanner.ts';
 
 describe('Batch CSV Parser & Report Exporter', () => {
   it('normalizes URLs, host:port, and bare hostnames', () => {
@@ -115,5 +115,40 @@ describe('Batch CSV Parser & Report Exporter', () => {
     assert.ok(csvLines[1].includes('cloudflare.com,443,OK,PQC_HYBRID,NON_COMPLIANT'));
     assert.ok(csvLines[1].includes('"EC, (prime256v1)"'));
     assert.ok(csvLines[2].includes('unreachable.local,8443,FAILED,ERROR'));
+  });
+
+  it('detects plaintext (no encryption) endpoints and exports NO_ENCRYPTION', () => {
+    // Plaintext HTTP port (e.g. localhost:4321) returns CONNECTED + Cipher is (NONE) + wrong version number
+    assert.equal(
+      isPlaintextOpenSSLOutput(
+        'CONNECTED(00000006)\nNew, (NONE), Cipher is (NONE)\n',
+        'error:0A00010B:SSL routines::wrong version number'
+      ),
+      true
+    );
+
+    // Valid TLS handshake is NOT plaintext
+    assert.equal(
+      isPlaintextOpenSSLOutput('CONNECTED(00000006)\nNew, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384\n', ''),
+      false
+    );
+
+    // Refused connection is a network error, NOT plaintext
+    assert.equal(
+      isPlaintextOpenSSLOutput('', 'connect:errno=61\nConnection refused'),
+      false
+    );
+
+    const noEnc = buildNoEncryptionResult('localhost', 4321, 'tls');
+    assert.equal(noEnc.success, true);
+    assert.equal(noEnc.isEncrypted, false);
+    assert.equal(noEnc.cnsa?.overallLevel, 'NON_COMPLIANT');
+
+    const summary = summarizeBatchResults([noEnc]);
+    assert.equal(summary.noEncryption, 1);
+    assert.equal(summary.classicOnly, 0);
+
+    const csv = exportResultsToCsv([noEnc]);
+    assert.ok(csv.includes('localhost,4321,OK,NO_ENCRYPTION,NON_COMPLIANT'));
   });
 });
