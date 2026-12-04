@@ -342,23 +342,16 @@ export default function Dashboard() {
         </div>
 
         {/* PQC Word Cloud Graphic Card */}
-        <div className="cyber-card" style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-          <h3 style={{ fontSize: '1rem', color: 'var(--text-secondary)', fontFamily: 'var(--font-mono)', display: 'flex', justifyContent: 'space-between' }}>
-            <span>PQC_VISUAL_LANDSCAPE</span>
-            <span style={{ color: 'var(--cyan-accent)' }}>[WORD_CLOUD]</span>
-          </h3>
-          <div style={{ position: 'relative', borderRadius: '8px', overflow: 'hidden', border: '1px solid var(--border-color)', height: '140px' }}>
+        <div className="cyber-card" style={{ display: 'flex', padding: '0.75rem' }}>
+          <div style={{ position: 'relative', borderRadius: '8px', overflow: 'hidden', border: '1px solid var(--border-color)', width: '100%', height: '100%', minHeight: '180px' }}>
             <img 
               src="/pqc_word_cloud.jpg" 
               alt="Post-Quantum Cryptography Word Cloud Padlock" 
-              style={{ width: '100%', height: '100%', objectFit: 'cover', opacity: 0.8, transition: 'opacity 0.3s' }} 
+              style={{ width: '100%', height: '100%', objectFit: 'cover', opacity: 0.85, transition: 'opacity 0.3s' }} 
               onMouseEnter={(e) => e.currentTarget.style.opacity = '1'}
-              onMouseLeave={(e) => e.currentTarget.style.opacity = '0.8'}
+              onMouseLeave={(e) => e.currentTarget.style.opacity = '0.85'}
             />
           </div>
-          <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', lineHeight: '1.3' }}>
-            Interactive landscape representing NIST post-quantum key agreement standards (ML-KEM) and signatures (ML-DSA).
-          </p>
         </div>
       </section>
 
