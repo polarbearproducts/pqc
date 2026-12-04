@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Security updates are provided for the latest code on `main` and the most recent container image published to `ghcr.io/polarbearproducts/pqc:latest`.
+Security updates are provided for the latest code on `main` and the most recent container image published to `ghcr.io/totalkit/pqc:latest`.
 
 | Version / Channel | Supported |
 | :--- | :---: |
@@ -17,7 +17,7 @@ Security updates are provided for the latest code on `main` and the most recent 
 
 Instead, submit a private report using GitHub's Private Vulnerability Reporting:
 
-* **Private Advisory Form:** https://github.com/polarbearproducts/pqc/security/advisories/new
+* **Private Advisory Form:** https://github.com/totalkit/pqc/security/advisories/new
 
 When submitting a report, please include:
 1. A clear description of the vulnerability and potential impact.

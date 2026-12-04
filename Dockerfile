@@ -16,7 +16,7 @@ RUN npm ci --omit=dev
 
 # Minimal hardened runner stage
 FROM node:26-alpine AS runner
-LABEL org.opencontainers.image.source="https://github.com/polarbearproducts/pqc"
+LABEL org.opencontainers.image.source="https://github.com/totalkit/pqc"
 LABEL org.opencontainers.image.description="Post-Quantum Cryptography (PQC) and NSA CNSA 1.0/2.0 Preparedness Auditor"
 LABEL org.opencontainers.image.licenses="GPL-3.0-or-later"
 WORKDIR /app
